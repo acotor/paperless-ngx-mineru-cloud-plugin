@@ -1,0 +1,9 @@
+# Example docker-compose override for stock Paperless-ngx 3.x images.
+# Copy the init script and built wheel to host directories and mount them read-only.
+services:
+  webserver:
+    volumes:
+      - ./custom-cont-init.d:/custom-cont-init.d:ro
+      - ./plugins:/opt/plugins:ro
+    env_file:
+      - .env

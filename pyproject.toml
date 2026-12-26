@@ -1,0 +1,79 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "paperless-ngx-mineru-cloud-plugin"
+dynamic = ["version"]
+description = "Paperless-ngx 3.x PDF parser plugin powered by MinerU official cloud API (supports both token-free Flash and token-authenticated v4 Precision modes)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "paperless-ngx-mineru-cloud-plugin contributors" }]
+keywords = [
+    "paperless",
+    "paperless-ngx",
+    "mineru",
+    "pdf",
+    "ocr",
+    "parser",
+    "plugin",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Framework :: Django",
+    "Intended Audience :: System Administrators",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Text Processing",
+]
+# Core runtime deps already ship with the official Paperless-ngx 3.x image.
+# Versions are kept loose so installing never overrides Paperless-ngx pins.
+dependencies = [
+    "httpx>=0.27",
+    "pikepdf>=9",
+]
+
+[project.optional-dependencies]
+textlayer = [
+    "ocrmypdf>=16",
+    "pdfminer.six>=20231228",
+]
+dev = [
+    "pytest>=8",
+    "respx>=0.21",
+    "ruff>=0.6",
+    "ocrmypdf>=16",
+    "pdfminer.six>=20231228",
+]
+
+[project.urls]
+Homepage = "https://github.com/acotor/paperless-ngx-mineru-cloud-plugin"
+Repository = "https://github.com/acotor/paperless-ngx-mineru-cloud-plugin"
+Issues = "https://github.com/acotor/paperless-ngx-mineru-cloud-plugin/issues"
+
+[project.entry-points."paperless_ngx.parsers"]
+mineru_cloud = "paperless_mineru_cloud.parser:MineruCloudParser"
+
+[tool.setuptools.dynamic]
+version = { attr = "paperless_mineru_cloud.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["paperless_mineru_cloud*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "UP", "B", "SIM"]
