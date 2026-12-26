@@ -21,9 +21,10 @@ env/
 .coverage
 htmlcov/
 
-# Local private context, agent rules & secrets (never commit or distribute)
+# Local workspace files & secrets (never commit or distribute)
 AGENTS.md
 docs/local/
+docs/rfcs/
 .env
 .env.*
 !.env.example
