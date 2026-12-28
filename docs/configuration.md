@@ -9,13 +9,15 @@ All settings are configured via environment variables (and optionally a mounted 
 | **A. Default (Zero-config Flash)** | *(none)* | Token-free Flash (`≤10 MB / ≤20 pages`), skips born-digital PDFs when no archive is requested, yields oversized PDFs to Tesseract. |
 | **B. Token-free Multi-page** | `PAPERLESS_MINERU_CLOUD_PROFILE=free-max` | Enables per-page born-digital filtering (`≥20 chars`) + paced Flash chunking (up to 4 chunks / 60 pages). |
 | **C. Precision Standard** | `PAPERLESS_MINERU_CLOUD_TOKEN_FILE=/usr/src/paperless/data/mineru_token` | Precision `/api/v4` (`≤200 MB / ≤200 pages`), searchable PDF/A-2b archive, hot-reloaded token file, Flash fallback if daily quota is exhausted and file fits Flash. |
-| **D. Precision Bulk** | Strategy C + `PAPERLESS_MINERU_CLOUD_PROFILE=precision-bulk` | Adds per-page born-digital filtering (`≥20 chars`, keeping native pages local), Precision batch chunking (up to 5 chunks / 600 pages) with full archive coordinate remapping, and CST daily quota circuit breaking. |
+| **D. Precision Bulk** | Strategy C + `PAPERLESS_MINERU_CLOUD_PROFILE=precision-bulk` | Adds per-page born-digital filtering (`≥20 chars`, keeping clean native pages local while routing scanned/garbled pages to `vlm`), Precision batch chunking (up to 5 chunks / 600 pages) with full archive coordinate remapping, and CST daily quota circuit breaking. |
+| **E. Full-Cloud Hybrid** | Strategy D + `PAPERLESS_MINERU_CLOUD_PAGE_FILTER=off` + `PAPERLESS_MINERU_CLOUD_SKIP_BORN_DIGITAL=false` | Sends all pages to Precision cloud using `MODEL=hybrid` (default): clean born-digital pages run on `pipeline` (`is_ocr=False`) for exact character fidelity + clean paragraphs/GFM tables, while scanned/garbled pages and images run on `vlm` (`is_ocr=True`). |
 
 ## Authentication, Token Lifecycle & Mode
 
 | Variable | Default | Description |
 | --- | --- | --- |
 | `PAPERLESS_MINERU_CLOUD_ENABLED` | `true` | Set to `false` to disable the plugin without uninstalling it. |
+| `PAPERLESS_MINERU_CLOUD_IMAGES_ENABLED` | `true` | Enable MinerU Cloud OCR + searchable PDF/A archiving for common raster images (`JPEG`, `PNG`, `WebP`, `TIFF`, `BMP`, `GIF`, `HEIC`). Set to `false` to keep images on Paperless built-in Tesseract. |
 | `PAPERLESS_MINERU_CLOUD_TOKEN_FILE` | *(unset)* | Path to a mounted file containing the MinerU API token (e.g. `/usr/src/paperless/data/mineru_token`). Hot-reloaded on each parse without restarting Paperless; takes precedence over `PAPERLESS_MINERU_CLOUD_TOKEN` when non-empty. |
 | `PAPERLESS_MINERU_CLOUD_TOKEN` | *(unset)* | MinerU Cloud API token (also falls back to `MINERU_TOKEN`). |
 | `PAPERLESS_MINERU_CLOUD_TOKEN_WARN_DAYS` | `14` | Days before JWT token expiry to log a daily renewal warning (`0` disables advance warning). |
@@ -27,7 +29,7 @@ All settings are configured via environment variables (and optionally a mounted 
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `PAPERLESS_MINERU_CLOUD_MODEL` | `vlm` | Precision mode model version (`vlm` or `pipeline`). |
+| `PAPERLESS_MINERU_CLOUD_MODEL` | `hybrid` | Precision mode model routing: `hybrid` (clean born-digital pages → `pipeline` with `is_ocr=False`, scanned/garbled pages & images → `vlm` with `is_ocr=True`), `vlm`, or `pipeline`. |
 | `PAPERLESS_MINERU_CLOUD_OCR` | `auto` | `auto` (enable OCR for scanned PDFs, disable for born-digital), `true`, or `false`. |
 | `PAPERLESS_MINERU_CLOUD_LANGUAGE` | *(from `PAPERLESS_OCR_LANGUAGE` or `ch`)* | MinerU document language hint. |
 | `PAPERLESS_MINERU_CLOUD_ENABLE_FORMULA` | `true` | Enable formula recognition. |

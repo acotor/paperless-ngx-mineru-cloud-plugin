@@ -26,7 +26,8 @@ FLASH_MAX_PAGES = 20
 Mode = Literal["auto", "precision", "flash"]
 EffectiveMode = Literal["precision", "flash"]
 Profile = Literal["simple", "free-max", "precision-bulk"]
-ModelVersion = Literal["vlm", "pipeline"]
+ApiModelVersion = Literal["vlm", "pipeline"]
+ModelVersion = Literal["vlm", "pipeline", "hybrid"]
 OcrMode = Literal["auto", "true", "false"]
 ContentFormat = Literal["markdown", "text"]
 FallbackPolicy = Literal["tesseract", "fail"]
@@ -36,7 +37,7 @@ PageFilterMode = Literal["off", "auto"]
 
 _VALID_MODES: set[str] = {"auto", "precision", "flash"}
 _VALID_PROFILES: set[str] = {"simple", "free-max", "precision-bulk"}
-_VALID_MODELS: set[str] = {"vlm", "pipeline"}
+_VALID_MODELS: set[str] = {"vlm", "pipeline", "hybrid"}
 _VALID_OCR_MODES: set[str] = {"auto", "true", "false"}
 _VALID_CONTENT_FORMATS: set[str] = {"markdown", "text"}
 _VALID_POLICIES: set[str] = {"tesseract", "fail"}
@@ -188,13 +189,14 @@ class MineruCloudConfig:
     """Resolved runtime configuration for MinerU Cloud PDF parser."""
 
     enabled: bool = True
+    images_enabled: bool = True
     token: str = ""
     token_file: str = ""
     token_warn_days: int = 14
     mode: Mode = "auto"
     profile: Profile = "simple"
     quota_fallback_to_flash: bool = True
-    model: ModelVersion = "vlm"
+    model: ModelVersion = "hybrid"
     ocr: OcrMode = "auto"
     language: str = "ch"
     enable_formula: bool = True
@@ -272,6 +274,11 @@ class MineruCloudConfig:
                 True,
                 "PAPERLESS_MINERU_CLOUD_ENABLED",
             ),
+            images_enabled=_parse_bool(
+                get("PAPERLESS_MINERU_CLOUD_IMAGES_ENABLED"),
+                True,
+                "PAPERLESS_MINERU_CLOUD_IMAGES_ENABLED",
+            ),
             token=env_token,
             token_file=token_file,
             token_warn_days=_parse_int(
@@ -295,7 +302,7 @@ class MineruCloudConfig:
             model=_parse_choice(  # type: ignore[arg-type]
                 get("PAPERLESS_MINERU_CLOUD_MODEL"),
                 _VALID_MODELS,
-                "vlm",
+                "hybrid",
                 "PAPERLESS_MINERU_CLOUD_MODEL",
             ),
             ocr=_parse_choice(  # type: ignore[arg-type]

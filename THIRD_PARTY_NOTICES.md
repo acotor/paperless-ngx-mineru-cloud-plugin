@@ -38,4 +38,6 @@ This package does not bundle third-party binaries, fonts, or Paperless-ngx sourc
 - **httpx** (`BSD-3-Clause`): HTTP client used to call the official MinerU Cloud API.
 - **pikepdf** (`MPL-2.0`): PDF inspection, chunking, and text-layer stream writing.
 - **OCRmyPDF** (`MPL-2.0`, optional): Used at runtime when present in the host environment for PDF/A conversion (`ocr_engine="none"`) and runtime access to `ocrmypdf.data/Occulta.ttf` (the font file is not copied into or redistributed by this package).
-- **pdfminer.six** (`MIT`, optional): Used at runtime when present for per-page embedded text detection.
+- **pdfminer.six** (`MIT`, optional): Used at runtime when present for per-page embedded text and garbled-text detection.
+- **Pillow** (`MIT-CMU`, optional) & **img2pdf** (`LGPL-3.0-or-later`, optional): Used at runtime via Python API when present in the host environment to normalize raster images (EXIF rotation, alpha flattening, multi-page TIFF) into temporary PDFs for OCR and searchable PDF/A archiving.
+- **pillow-heif** (`BSD-3-Clause`, wrapping `libheif` under `LGPL-3.0`, optional): Used at runtime when present in the host environment to decode `image/heic` inputs (not bundled).

@@ -507,3 +507,58 @@ def test_precision_batch_two_chunks_and_403_download_url_refresh(tmp_path: Path)
     assert len(results) == 2
     assert results[0].task_id == "t1" and results[0].zip_bytes == z1
     assert results[1].task_id == "t2" and results[1].zip_bytes == z2
+
+
+@respx.mock
+def test_precision_model_version_override_maps_hybrid_and_pipeline(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    pdf_path = tmp_path / "native.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4\n%%EOF\n")
+    z = make_precision_zip(markdown="Clean Pipeline Text")
+
+    captured_models: list[str] = []
+
+    def _submit_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_models.append(body["model_version"])
+        return httpx.Response(
+            200,
+            json={
+                "code": 0,
+                "data": {"batch_id": "b-mod", "file_urls": ["https://oss.example.com/u"]},
+            },
+        )
+
+    respx.post("https://mineru.net/api/v4/file-urls/batch").mock(side_effect=_submit_handler)
+    respx.put("https://oss.example.com/u").mock(return_value=httpx.Response(200))
+    respx.get("https://mineru.net/api/v4/extract-results/batch/b-mod").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "code": 0,
+                "data": {
+                    "extract_result": [
+                        {
+                            "task_id": "t-m",
+                            "file_name": "native.pdf",
+                            "state": "done",
+                            "full_zip_url": "https://oss.example.com/z",
+                        },
+                    ],
+                },
+            },
+        ),
+    )
+    respx.get("https://oss.example.com/z").mock(return_value=httpx.Response(200, content=z))
+
+    cfg = MineruCloudConfig(token="tok", mode="precision", model="hybrid")
+    with MineruCloudClient(cfg, sleep_fn=lambda _: None) as client:
+        # Default fallback for hybrid when no override given -> "vlm" (never "hybrid")
+        client.extract_precision(pdf_path, is_ocr=True)
+        # Explicit override -> "pipeline"
+        client.extract_precision(pdf_path, is_ocr=False, model_version="pipeline")
+
+    assert captured_models == ["vlm", "pipeline"]

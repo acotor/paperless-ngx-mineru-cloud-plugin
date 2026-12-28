@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-28
+
+### Added
+- **Hybrid cloud model routing** (`PAPERLESS_MINERU_CLOUD_MODEL=hybrid`, new default): routes clean born-digital PDFs/pages sent to Precision through `pipeline` (`is_ocr=False`) for exact native-character fidelity and GFM tables, while routing scanned pages, garbled pages, and raster images through `vlm` (`is_ocr=True`), with page-order interleaving and selective text-layer archiving for mixed PDFs under `PAGE_FILTER=off`.
+- **Garbled / pseudo-born-digital PDF detection** (`is_text_garbled()`): automatically detects broken `/ToUnicode` `(cid:xxx)` streams, replacement/PUA/control character corruption, and severe gibberish during both pre-flight/per-page analysis and archive text-layer skipping, routing corrupted pages to OCR/VLM instead of keeping broken text.
+- **Common raster image support** (`image_prep.py`, toggleable via `PAPERLESS_MINERU_CLOUD_IMAGES_ENABLED`, default `true`): supports `JPEG`, `PNG`, `WebP`, single/multi-page `TIFF`, `BMP`, `GIF`, and optional `HEIC` (`pillow-heif`), normalizing EXIF orientation and transparency locally into an upright PDF before MinerU `vlm` extraction to produce searchable Archive PDF/A-2b files in Precision mode and clean WebP thumbnails in Flash mode.
+
 ## [0.2.0] - 2026-12-28
 
 ### Added

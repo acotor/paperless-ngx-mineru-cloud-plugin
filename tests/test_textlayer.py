@@ -81,6 +81,16 @@ def test_pages_with_text_detects_embedded_layer(tmp_path: Path) -> None:
 
     assert pages_with_text(layered, min_chars=20) == {0}
 
+    # Garbled text layer must NOT be treated as usable existing text
+    garbled = tmp_path / "garbled.pdf"
+    cid_spam = " ".join(f"(cid:{i})" for i in range(1, 25))
+    add_text_layer(
+        src,
+        [TextItem(page_idx=0, bbox=(0.1, 0.1, 0.9, 0.2), text=cid_spam, single_line=True)],
+        garbled,
+    )
+    assert pages_with_text(garbled, min_chars=20) == set()
+
 
 def test_convert_to_pdfa_skips_when_output_type_is_plain_pdf(tmp_path: Path) -> None:
     src = make_blank_pdf(tmp_path / "in.pdf")

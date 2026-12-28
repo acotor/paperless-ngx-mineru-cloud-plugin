@@ -48,11 +48,16 @@ class TextItem:
 
 @dataclass(frozen=True)
 class ParsedArchiveResult:
-    """Extracted text and layout items from a MinerU Precision result ZIP."""
+    """Extracted text, per-page Markdown, and layout items from a MinerU Precision result ZIP."""
 
     raw_markdown: str
     cleaned_text: str
     text_items: list[TextItem]
+    page_texts: dict[int, str] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.page_texts is None:
+            object.__setattr__(self, "page_texts", {})
 
 
 class _TableHTMLParser(HTMLParser):
@@ -146,7 +151,7 @@ def clean_markdown(
     if not markdown:
         return ""
 
-    text = markdown.replace("\r\n", "\n").replace("\r", "\n")
+    text = markdown.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ")
     as_gfm_table = output_format == "markdown"
     # Convert embedded HTML tables to GFM Markdown tables (markdown) or readable rows (text).
     text = _HTML_TABLE_PATTERN.sub(
@@ -420,6 +425,79 @@ def extract_text_items_from_layout(data: Any) -> list[TextItem]:
     return []
 
 
+def _extract_page_texts_from_content_list(
+    entries: list[Any],
+    *,
+    output_format: Literal["markdown", "text"] = "markdown",
+) -> dict[int, str]:
+    """Build per-page Markdown/text from MinerU ``*_content_list.json``.
+
+    Preserves joined paragraphs, heading levels, and HTML->GFM tables per page
+    while omitting discarded headers/footers.
+    """
+    by_page: dict[int, list[str]] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        etype = str(entry.get("type") or "").lower()
+        if etype == "discarded":
+            continue
+        page_idx = int(entry.get("page_idx", 0))
+        parts: list[str] = []
+
+        if isinstance(entry.get("text"), str) and entry["text"].strip():
+            txt = entry["text"].strip()
+            level = entry.get("text_level")
+            if (
+                output_format == "markdown"
+                and isinstance(level, int)
+                and 1 <= level <= 6
+                and not txt.startswith("#")
+            ):
+                txt = f"{'#' * level} {txt}"
+            parts.append(txt)
+
+        if isinstance(entry.get("table_caption"), list):
+            cap = " ".join(str(x).strip() for x in entry["table_caption"] if str(x).strip())
+            if cap:
+                parts.append(cap)
+        elif isinstance(entry.get("table_caption"), str) and entry["table_caption"].strip():
+            parts.append(entry["table_caption"].strip())
+
+        if isinstance(entry.get("table_body"), str) and entry["table_body"].strip():
+            parts.append(entry["table_body"].strip())
+
+        if isinstance(entry.get("table_footnote"), list):
+            fn = " ".join(str(x).strip() for x in entry["table_footnote"] if str(x).strip())
+            if fn:
+                parts.append(fn)
+        elif isinstance(entry.get("table_footnote"), str) and entry["table_footnote"].strip():
+            parts.append(entry["table_footnote"].strip())
+
+        if isinstance(entry.get("latex"), str) and entry["latex"].strip():
+            parts.append(entry["latex"].strip())
+
+        for cap_field in ("image_caption", "image_footnote"):
+            val = entry.get(cap_field)
+            if isinstance(val, list):
+                joined = " ".join(str(x).strip() for x in val if str(x).strip())
+                if joined:
+                    parts.append(joined)
+            elif isinstance(val, str) and val.strip():
+                parts.append(val.strip())
+
+        block = "\n\n".join(p for p in parts if p).strip()
+        if block:
+            by_page.setdefault(page_idx, []).append(block)
+
+    result: dict[int, str] = {}
+    for page_idx, blocks in by_page.items():
+        cleaned = clean_markdown("\n\n".join(blocks), output_format=output_format)
+        if cleaned:
+            result[page_idx] = cleaned
+    return result
+
+
 def parse_precision_zip(
     zip_bytes: bytes,
     *,
@@ -484,11 +562,31 @@ def parse_precision_zip(
     if not cleaned_text and text_items:
         cleaned_text = "\n".join(item.text for item in text_items).strip()
 
+    page_texts: dict[int, str] = {}
+    if isinstance(content_list_json, list):
+        page_texts = _extract_page_texts_from_content_list(
+            content_list_json,
+            output_format=content_format,
+        )
+
     return ParsedArchiveResult(
         raw_markdown=raw_markdown,
         cleaned_text=cleaned_text,
         text_items=text_items,
+        page_texts=page_texts,
     )
+
+
+def remap_page_texts(
+    page_texts: dict[int, str],
+    orig_page_indices: list[int],
+) -> dict[int, str]:
+    """Remap chunk-local 0-based ``page_idx`` keys back to original PDF page indices."""
+    return {
+        orig_page_indices[idx]: text
+        for idx, text in page_texts.items()
+        if 0 <= idx < len(orig_page_indices) and text.strip()
+    }
 
 
 def remap_text_items(

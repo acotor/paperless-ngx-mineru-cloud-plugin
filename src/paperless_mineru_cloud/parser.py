@@ -17,7 +17,7 @@ import pikepdf
 
 from . import __version__
 from .client import CloudExtractResult, MineruCloudClient
-from .config import EffectiveMode, MineruCloudConfig
+from .config import ApiModelVersion, EffectiveMode, MineruCloudConfig
 from .errors import (
     TOKEN_MANAGEMENT_URL,
     MineruAuthError,
@@ -29,12 +29,21 @@ from .errors import (
     MineruQuotaExceededError,
     MineruRateLimitError,
 )
+from .image_prep import (
+    IMAGE_MIME_TYPES,
+    heic_supported,
+    image_to_pdf,
+    inspect_image,
+    is_image_mime,
+    make_image_thumbnail_webp,
+)
 from .pdf_prep import (
     PageTextInfo,
     PdfChunk,
     analyze_pages,
     build_pdf_chunks,
     chunk_limits_for_mode,
+    is_text_garbled,
     prepare_upload_copy,
     safe_upload_filename,
 )
@@ -43,6 +52,7 @@ from .result_parser import (
     clean_markdown,
     extract_page_texts_from_items,
     parse_precision_zip,
+    remap_page_texts,
     remap_text_items,
 )
 from .state import StateStore
@@ -50,7 +60,7 @@ from .textlayer import add_text_layer, convert_to_pdfa, pages_with_text
 
 logger = logging.getLogger("paperless.parsing.mineru_cloud")
 
-_SUPPORTED_MIME_TYPES: dict[str, str] = {"application/pdf": ".pdf"}
+_SUPPORTED_MIME_TYPES: dict[str, str] = {"application/pdf": ".pdf", **IMAGE_MIME_TYPES}
 _MIN_BORN_DIGITAL_CHARS = 50
 _MIN_PAGE_TEXT_CHARS = 20
 _FLASH_COOLDOWN_ON_429_S = 15.0
@@ -160,16 +170,26 @@ def _inspect_pdf(document_path: Path) -> tuple[int, int]:
 
 def _extract_born_digital(document_path: Path) -> tuple[str, bool]:
     """Extract embedded text and determine born-digital status via Paperless core helpers."""
+    embedded_text = ""
+    born_digital = False
     try:
         from paperless.parsers.utils import pdf_born_digital_text  # type: ignore[attr-defined]
 
-        text, born_digital = pdf_born_digital_text(document_path, log=logger)
-        return (text or ""), bool(born_digital)
+        text, flag = pdf_born_digital_text(document_path, log=logger)
+        embedded_text = text or ""
+        born_digital = bool(flag)
     except Exception:
-        pass
+        embedded_text = _extract_embedded_text(document_path)
+        born_digital = _is_born_digital(document_path, embedded_text)
 
-    embedded_text = _extract_embedded_text(document_path)
-    return embedded_text, _is_born_digital(document_path, embedded_text)
+    if born_digital and is_text_garbled(embedded_text):
+        logger.info(
+            "Embedded text in '%s' appears garbled/corrupted; treating PDF as scanned for OCR.",
+            document_path.name,
+        )
+        return embedded_text, False
+
+    return embedded_text, born_digital
 
 
 def _extract_embedded_text(document_path: Path) -> str:
@@ -277,7 +297,7 @@ class MineruCloudParser:
     """Paperless-ngx 3.x PDF document parser powered by MinerU official Cloud API."""
 
     # Class-level identity required by Paperless-ngx ParserProtocol
-    name: str = "MinerU Cloud PDF Parser"
+    name: str = "MinerU Cloud Document Parser"
     version: str = __version__
     author: str = "paperless-ngx-mineru-cloud-plugin contributors"
     url: str = "https://github.com/acotor/paperless-ngx-mineru-cloud-plugin"
@@ -301,6 +321,13 @@ class MineruCloudParser:
         if not config.enabled:
             return None
 
+        image_input = is_image_mime(mime_type)
+        if image_input:
+            if not config.images_enabled:
+                return None
+            if mime_type == "image/heic" and not heic_supported():
+                return None
+
         try:
             effective_mode = config.resolve_mode()
         except MineruConfigError as exc:
@@ -311,7 +338,10 @@ class MineruCloudParser:
 
         if path is not None and path.is_file():
             try:
-                file_size, page_count = _inspect_pdf(path)
+                if image_input:
+                    file_size, page_count = inspect_image(path, mime_type)
+                else:
+                    file_size, page_count = _inspect_pdf(path)
             except MineruInvalidDocumentError as exc:
                 if config.on_error == "tesseract":
                     logger.warning("%s Declining so Paperless can fall back to Tesseract.", exc)
@@ -321,7 +351,7 @@ class MineruCloudParser:
             # When page_filter=auto is enabled on a mixed PDF, a large PDF might have very
             # few scanned pages; skip strict pre-score page rejection if chunking is enabled
             # and let parse() perform exact per-page filtering & chunking.
-            if not (config.chunk_enabled and config.page_filter == "auto"):
+            if image_input or not (config.chunk_enabled and config.page_filter == "auto"):
                 limit_error = _check_limits(
                     config,
                     effective_mode,
@@ -414,13 +444,16 @@ class MineruCloudParser:
 
         parse_error_cls = _get_parse_error_class()
 
-        if mime_type != "application/pdf":
+        if mime_type not in _SUPPORTED_MIME_TYPES:
             raise parse_error_cls(
-                f"MinerU Cloud parser only supports application/pdf (got {mime_type!r}).",
+                f"MinerU Cloud parser does not support MIME type {mime_type!r}.",
             )
 
         try:
-            self._parse_pdf(doc_path, produce_archive=produce_archive)
+            if is_image_mime(mime_type):
+                self._parse_image(doc_path, mime_type=mime_type, produce_archive=produce_archive)
+            else:
+                self._parse_pdf(doc_path, produce_archive=produce_archive)
         except MineruCloudError as exc:
             if isinstance(exc, MineruFileLimitError) and self._config.on_limit == "tesseract":
                 logger.warning("%s Falling back to built-in Tesseract parser.", exc)
@@ -528,6 +561,50 @@ class MineruCloudParser:
             return page_count <= self._config.effective_max_total_pages("flash")
         return self._config.fits_flash_limits(file_size, page_count)
 
+    def _resolve_is_ocr(self, default_val: bool) -> bool:
+        if self._config.ocr == "true":
+            return True
+        if self._config.ocr == "false":
+            return False
+        return default_val
+
+    def _parse_image(
+        self,
+        doc_path: Path,
+        *,
+        mime_type: str,
+        produce_archive: bool,
+    ) -> None:
+        orig_size, orig_pages = inspect_image(doc_path, mime_type)
+        effective_mode = self._preflight_token_and_mode(
+            file_size=orig_size,
+            page_count=orig_pages,
+        )
+
+        normalized_pdf = self._tempdir / "image_source.pdf"
+        image_to_pdf(doc_path, normalized_pdf, mime_type=mime_type)
+        pdf_size, page_count = _inspect_pdf(normalized_pdf)
+        chosen_model: ApiModelVersion | None = (
+            "vlm"
+            if effective_mode == "precision" and self._config.model == "hybrid"
+            else (self._config.model if effective_mode == "precision" else None)  # type: ignore[assignment]
+        )
+
+        self._execute_cloud_plan(
+            doc_path=normalized_pdf,
+            effective_mode=effective_mode,
+            file_size=pdf_size,
+            total_pages=page_count,
+            cloud_page_indices=list(range(page_count)),
+            local_page_texts={},
+            is_ocr=self._resolve_is_ocr(True),
+            model_version=chosen_model,
+            produce_archive=produce_archive,
+            skip_pages_override=set(),
+            display_name=doc_path.name,
+            upload_name_source=Path(f"{doc_path.stem}.pdf"),
+        )
+
     def _parse_pdf(self, doc_path: Path, *, produce_archive: bool) -> None:
         file_size, page_count = _inspect_pdf(doc_path)
         effective_mode = self._preflight_token_and_mode(
@@ -535,7 +612,7 @@ class MineruCloudParser:
             page_count=page_count,
         )
 
-        # Page-level filtering (when enabled) separates born-digital vs scanned pages.
+        # Page-level filtering (when enabled) separates clean born-digital vs scanned/garbled pages.
         page_infos: list[PageTextInfo] | None = None
         cloud_page_indices = list(range(page_count))
         local_page_texts: dict[int, str] = {}
@@ -561,56 +638,309 @@ class MineruCloudParser:
                 ).strip()
                 return
             if not cloud_page_indices:
-                # skip_born_digital=False -> send all pages to cloud
+                # All clean born-digital + skip_born_digital=False -> send to cloud
                 cloud_page_indices = list(range(page_count))
                 local_page_texts = {}
-        else:
-            embedded_text, born_digital = _extract_born_digital(doc_path)
-            if not produce_archive and self._config.skip_born_digital and born_digital:
-                logger.info(
-                    "Skipping MinerU Cloud upload for born-digital PDF '%s' "
-                    "(produce_archive=False).",
-                    doc_path.name,
-                )
-                self._text = embedded_text.strip()
-                return
-            if self._config.ocr == "true":
-                default_is_ocr = True
-            elif self._config.ocr == "false":
-                default_is_ocr = False
+                all_clean_digital = True
             else:
-                default_is_ocr = not born_digital
-            return self._execute_cloud_plan(
+                all_clean_digital = False
+
+            chosen_model: ApiModelVersion | None = None
+            if effective_mode == "precision":
+                if self._config.model == "hybrid":
+                    chosen_model = "pipeline" if all_clean_digital else "vlm"
+                else:
+                    chosen_model = self._config.model
+
+            is_ocr = self._resolve_is_ocr(not all_clean_digital)
+            skip_override = (
+                set(range(page_count)) if all_clean_digital else set(local_page_texts.keys())
+            )
+            self._execute_cloud_plan(
                 doc_path=doc_path,
                 effective_mode=effective_mode,
                 file_size=file_size,
                 total_pages=page_count,
                 cloud_page_indices=cloud_page_indices,
-                local_page_texts={},
-                is_ocr=default_is_ocr,
+                local_page_texts=local_page_texts,
+                is_ocr=is_ocr,
+                model_version=chosen_model,
+                produce_archive=produce_archive,
+                skip_pages_override=skip_override,
+            )
+            return
+
+        # page_filter == "off": full-document path (with optional Precision hybrid split)
+        if effective_mode == "precision" and self._config.model == "hybrid":
+            if not produce_archive and self._config.skip_born_digital:
+                embedded_text, born_digital = _extract_born_digital(doc_path)
+                if born_digital:
+                    logger.info(
+                        "Skipping MinerU Cloud upload for born-digital PDF '%s' "
+                        "(produce_archive=False).",
+                        doc_path.name,
+                    )
+                    self._text = embedded_text.strip()
+                    return
+
+            page_infos = analyze_pages(doc_path, min_chars=_MIN_PAGE_TEXT_CHARS)
+            digital_indices = [info.page_idx for info in page_infos if info.is_born_digital]
+            scan_indices = [info.page_idx for info in page_infos if not info.is_born_digital]
+
+            if not scan_indices:
+                self._execute_cloud_plan(
+                    doc_path=doc_path,
+                    effective_mode=effective_mode,
+                    file_size=file_size,
+                    total_pages=page_count,
+                    cloud_page_indices=digital_indices,
+                    local_page_texts={},
+                    is_ocr=self._resolve_is_ocr(False),
+                    model_version="pipeline",
+                    produce_archive=produce_archive,
+                    skip_pages_override=set(digital_indices),
+                )
+                return
+
+            if not digital_indices:
+                self._execute_cloud_plan(
+                    doc_path=doc_path,
+                    effective_mode=effective_mode,
+                    file_size=file_size,
+                    total_pages=page_count,
+                    cloud_page_indices=scan_indices,
+                    local_page_texts={},
+                    is_ocr=self._resolve_is_ocr(True),
+                    model_version="vlm",
+                    produce_archive=produce_archive,
+                    skip_pages_override=set(),
+                )
+                return
+
+            self._execute_hybrid_split_plan(
+                doc_path=doc_path,
+                file_size=file_size,
+                total_pages=page_count,
+                digital_indices=digital_indices,
+                scan_indices=scan_indices,
                 produce_archive=produce_archive,
             )
+            return
 
-        # Determine OCR flag for filtered pages (usually scanned pages -> is_ocr=True)
-        if self._config.ocr == "true":
-            is_ocr = True
-        elif self._config.ocr == "false":
-            is_ocr = False
-        else:
-            is_ocr = any(
-                not page_infos[idx].is_born_digital for idx in cloud_page_indices
+        embedded_text, born_digital = _extract_born_digital(doc_path)
+        if not produce_archive and self._config.skip_born_digital and born_digital:
+            logger.info(
+                "Skipping MinerU Cloud upload for born-digital PDF '%s' "
+                "(produce_archive=False).",
+                doc_path.name,
             )
+            self._text = embedded_text.strip()
+            return
 
+        explicit_model: ApiModelVersion | None = (
+            self._config.model
+            if effective_mode == "precision" and self._config.model != "hybrid"
+            else None
+        )
         self._execute_cloud_plan(
             doc_path=doc_path,
             effective_mode=effective_mode,
             file_size=file_size,
             total_pages=page_count,
             cloud_page_indices=cloud_page_indices,
-            local_page_texts=local_page_texts,
-            is_ocr=is_ocr,
+            local_page_texts={},
+            is_ocr=self._resolve_is_ocr(not born_digital),
+            model_version=explicit_model,
             produce_archive=produce_archive,
         )
+
+    def _execute_hybrid_split_plan(
+        self,
+        *,
+        doc_path: Path,
+        file_size: int,
+        total_pages: int,
+        digital_indices: list[int],
+        scan_indices: list[int],
+        produce_archive: bool,
+    ) -> None:
+        """Route clean born-digital pages to ``pipeline`` and scanned/garbled pages to ``vlm``."""
+        limit_error = _check_limits(
+            self._config,
+            "precision",
+            filename=doc_path.name,
+            file_size_bytes=0,
+            page_count=total_pages,
+        )
+        if limit_error is not None:
+            raise limit_error
+
+        single_max_bytes, single_max_pages = self._config.limits_for_mode("precision")
+        c_max_bytes, c_max_pages = chunk_limits_for_mode("precision")
+        max_pages = c_max_pages if self._config.chunk_enabled else single_max_pages
+        max_bytes = c_max_bytes if self._config.chunk_enabled else single_max_bytes
+        total_chunk_budget = (
+            self._config.effective_max_chunks("precision") if self._config.chunk_enabled else 2
+        )
+
+        digital_chunks = build_pdf_chunks(
+            doc_path,
+            digital_indices,
+            self._tempdir / "chunks_pipeline",
+            effective_mode="precision",
+            max_pages=max_pages,
+            max_bytes=max_bytes,
+            max_chunks=max(1, total_chunk_budget - 1),
+            strip_owner_password=self._config.strip_owner_password,
+        )
+        remaining_budget = max(1, total_chunk_budget - len(digital_chunks))
+        scan_chunks = build_pdf_chunks(
+            doc_path,
+            scan_indices,
+            self._tempdir / "chunks_vlm",
+            effective_mode="precision",
+            max_pages=max_pages,
+            max_bytes=max_bytes,
+            max_chunks=remaining_budget,
+            strip_owner_password=self._config.strip_owner_password,
+        )
+
+        logger.info(
+            "[mineru-cloud] plan: doc=%s mode=precision(hybrid) total=%dp "
+            "pipeline=%dp(%d chunks) vlm=%dp(%d chunks)",
+            doc_path.name,
+            total_pages,
+            len(digital_indices),
+            len(digital_chunks),
+            len(scan_indices),
+            len(scan_chunks),
+        )
+
+        max_conc = self._config.effective_max_concurrency("precision")
+        with self._state.concurrency_slot("precision", max_conc):
+            if self._injected_client is not None:
+                dig_pages, _ = self._run_hybrid_group(
+                    client=self._injected_client,
+                    doc_path=doc_path,
+                    chunks=digital_chunks,
+                    model_version="pipeline",
+                    is_ocr=self._resolve_is_ocr(False),
+                )
+                scan_pages, scan_items = self._run_hybrid_group(
+                    client=self._injected_client,
+                    doc_path=doc_path,
+                    chunks=scan_chunks,
+                    model_version="vlm",
+                    is_ocr=self._resolve_is_ocr(True),
+                )
+            else:
+                with MineruCloudClient(self._config, sleep_fn=self._sleep) as client:
+                    dig_pages, _ = self._run_hybrid_group(
+                        client=client,
+                        doc_path=doc_path,
+                        chunks=digital_chunks,
+                        model_version="pipeline",
+                        is_ocr=self._resolve_is_ocr(False),
+                    )
+                    scan_pages, scan_items = self._run_hybrid_group(
+                        client=client,
+                        doc_path=doc_path,
+                        chunks=scan_chunks,
+                        model_version="vlm",
+                        is_ocr=self._resolve_is_ocr(True),
+                    )
+
+        merged_pages: list[str] = []
+        for p_idx in range(total_pages):
+            part = dig_pages.get(p_idx) or scan_pages.get(p_idx) or ""
+            if part.strip():
+                merged_pages.append(part.strip())
+        combined = "\n\n".join(merged_pages).strip()
+
+        if not combined:
+            self._handle_empty_output(doc_path, produce_archive=produce_archive)
+            return
+
+        self._text = combined
+        if produce_archive and self._config.text_layer and scan_items:
+            self._build_archive_pdf(doc_path, scan_items, skip_pages=set(digital_indices))
+
+    def _run_hybrid_group(
+        self,
+        *,
+        client: MineruCloudClient,
+        doc_path: Path,
+        chunks: list[PdfChunk],
+        model_version: ApiModelVersion,
+        is_ocr: bool,
+    ) -> tuple[dict[int, str], list[TextItem]]:
+        upload_names = [
+            safe_upload_filename(doc_path, chunk_index=idx) for idx in range(len(chunks))
+        ]
+        try:
+            if len(chunks) == 1 and not hasattr(client, "extract_precision_batch"):
+                res_list = [
+                    client.extract(
+                        chunks[0].chunk_path,
+                        is_ocr=is_ocr,
+                        file_size_bytes=chunks[0].size_bytes,
+                        page_count=len(chunks[0].orig_page_indices),
+                        model_version=model_version,
+                    ),
+                ]
+            else:
+                res_list = client.extract_precision_batch(
+                    [c.chunk_path for c in chunks],
+                    is_ocr=is_ocr,
+                    upload_names=upload_names,
+                    allow_partial_failures=(self._config.chunk_partial_fallback == "tesseract"),
+                    model_version=model_version,
+                )
+        except MineruAuthError:
+            self._state.mark_token_auth_failed(self._config.resolve_token())
+            raise
+        except MineruQuotaExceededError:
+            self._state.mark_precision_quota_exhausted()
+            raise
+
+        succeeded_pages = sum(
+            len(c.orig_page_indices)
+            for c, r in zip(chunks, res_list, strict=False)
+            if r.error is None
+        )
+        self._state.add_estimated_pages(succeeded_pages)
+
+        page_texts: dict[int, str] = {}
+        all_items: list[TextItem] = []
+        for chunk, result in zip(chunks, res_list, strict=False):
+            if result.error is not None:
+                if self._config.chunk_partial_fallback != "tesseract":
+                    raise result.error
+                fb = self._run_tesseract_on_chunk(chunk.chunk_path)
+                if chunk.orig_page_indices:
+                    page_texts[chunk.orig_page_indices[0]] = fb
+                continue
+            if result.zip_bytes is not None:
+                parsed = parse_precision_zip(
+                    result.zip_bytes,
+                    content_format=self._config.content_format,
+                )
+                remapped = remap_text_items(parsed.text_items, chunk.orig_page_indices)
+                all_items.extend(remapped)
+                if parsed.page_texts:
+                    page_texts.update(
+                        remap_page_texts(parsed.page_texts, chunk.orig_page_indices),
+                    )
+                elif remapped:
+                    page_texts.update(
+                        extract_page_texts_from_items(
+                            remapped,
+                            output_format=self._config.content_format,
+                        ),
+                    )
+                elif chunk.orig_page_indices and parsed.cleaned_text.strip():
+                    page_texts[chunk.orig_page_indices[0]] = parsed.cleaned_text.strip()
+        return page_texts, all_items
 
     def _execute_cloud_plan(
         self,
@@ -622,8 +952,14 @@ class MineruCloudParser:
         cloud_page_indices: list[int],
         local_page_texts: dict[int, str],
         is_ocr: bool,
+        model_version: ApiModelVersion | None = None,
         produce_archive: bool,
+        skip_pages_override: set[int] | None = None,
+        display_name: str | None = None,
+        upload_name_source: Path | None = None,
     ) -> None:
+        log_name = display_name or doc_path.name
+        name_source = upload_name_source or doc_path
         pages_to_cloud = len(cloud_page_indices)
         is_full_doc = pages_to_cloud == total_pages and not local_page_texts
 
@@ -631,7 +967,7 @@ class MineruCloudParser:
         limit_error = _check_limits(
             self._config,
             effective_mode,
-            filename=doc_path.name,
+            filename=log_name,
             file_size_bytes=file_size if is_full_doc else 0,
             page_count=pages_to_cloud,
         )
@@ -653,7 +989,7 @@ class MineruCloudParser:
                 err = _check_limits(
                     self._config,
                     effective_mode,
-                    filename=doc_path.name,
+                    filename=log_name,
                     file_size_bytes=file_size,
                     page_count=pages_to_cloud,
                 )
@@ -694,11 +1030,12 @@ class MineruCloudParser:
             f"{c.orig_page_indices[0] + 1}-{c.orig_page_indices[-1] + 1}"
             for c in chunks
         )
+        mode_desc = f"{effective_mode}({model_version})" if model_version else effective_mode
         logger.info(
             "[mineru-cloud] plan: doc=%s mode=%s total=%dp digital_local=%dp "
             "to_cloud=%dp chunks=%d (%s) is_ocr=%s",
-            doc_path.name,
-            effective_mode,
+            log_name,
+            mode_desc,
             total_pages,
             len(local_page_texts),
             pages_to_cloud,
@@ -709,12 +1046,13 @@ class MineruCloudParser:
 
         # Execute against MinerU Cloud with concurrency gate + state tracking
         text, text_items = self._run_chunks(
-            doc_path=doc_path,
+            doc_path=name_source,
             effective_mode=effective_mode,
             chunks=chunks,
             total_pages=total_pages,
             local_page_texts=local_page_texts,
             is_ocr=is_ocr,
+            model_version=model_version,
             produce_archive=produce_archive,
         )
 
@@ -726,7 +1064,9 @@ class MineruCloudParser:
         self._text = text
         if produce_archive and self._config.text_layer and text_items:
             known_skip = (
-                set(local_page_texts.keys()) if self._config.page_filter == "auto" else None
+                skip_pages_override
+                if skip_pages_override is not None
+                else (set(local_page_texts.keys()) if self._config.page_filter == "auto" else None)
             )
             self._build_archive_pdf(doc_path, text_items, skip_pages=known_skip)
 
@@ -739,6 +1079,7 @@ class MineruCloudParser:
         total_pages: int,
         local_page_texts: dict[int, str],
         is_ocr: bool,
+        model_version: ApiModelVersion | None = None,
         produce_archive: bool,
     ) -> tuple[str, list[TextItem]]:
         max_conc = self._config.effective_max_concurrency(effective_mode)
@@ -752,6 +1093,7 @@ class MineruCloudParser:
                     total_pages=total_pages,
                     local_page_texts=local_page_texts,
                     is_ocr=is_ocr,
+                    model_version=model_version,
                 )
             with MineruCloudClient(self._config, sleep_fn=self._sleep) as client:
                 return self._dispatch_chunks(
@@ -762,6 +1104,7 @@ class MineruCloudParser:
                     total_pages=total_pages,
                     local_page_texts=local_page_texts,
                     is_ocr=is_ocr,
+                    model_version=model_version,
                 )
 
     def _dispatch_chunks(
@@ -774,6 +1117,7 @@ class MineruCloudParser:
         total_pages: int,
         local_page_texts: dict[int, str],
         is_ocr: bool,
+        model_version: ApiModelVersion | None = None,
     ) -> tuple[str, list[TextItem]]:
         # Single-chunk fast path (preserves full compatibility with client.extract mocks)
         if len(chunks) == 1:
@@ -787,6 +1131,7 @@ class MineruCloudParser:
                     doc_path=doc_path,
                     effective_mode=effective_mode,
                     is_ocr=is_ocr,
+                    model_version=model_version,
                 )
             except MineruAuthError:
                 self._state.mark_token_auth_failed(self._config.resolve_token())
@@ -809,6 +1154,7 @@ class MineruCloudParser:
                         total_pages=total_pages,
                         local_page_texts=local_page_texts,
                         is_ocr=is_ocr,
+                        model_version=None,
                     )
                 raise
             except MineruQuotaExceededError:
@@ -836,11 +1182,16 @@ class MineruCloudParser:
                 for idx in range(len(chunks))
             ]
             try:
+                batch_kwargs: dict[str, Any] = {
+                    "is_ocr": is_ocr,
+                    "upload_names": upload_names,
+                    "allow_partial_failures": (self._config.chunk_partial_fallback == "tesseract"),
+                }
+                if model_version is not None:
+                    batch_kwargs["model_version"] = model_version
                 results = client.extract_precision_batch(
                     [c.chunk_path for c in chunks],
-                    is_ocr=is_ocr,
-                    upload_names=upload_names,
-                    allow_partial_failures=(self._config.chunk_partial_fallback == "tesseract"),
+                    **batch_kwargs,
                 )
             except MineruAuthError:
                 self._state.mark_token_auth_failed(self._config.resolve_token())
@@ -901,6 +1252,7 @@ class MineruCloudParser:
         doc_path: Path,
         effective_mode: EffectiveMode,
         is_ocr: bool,
+        model_version: ApiModelVersion | None = None,
     ) -> CloudExtractResult:
         if (
             effective_mode == "flash"
@@ -913,11 +1265,17 @@ class MineruCloudParser:
                 is_ocr=is_ocr,
                 upload_name=safe_upload_filename(doc_path),
             )
+        extract_kwargs: dict[str, Any] = {
+            "is_ocr": is_ocr,
+            "file_size_bytes": chunk.size_bytes,
+            "page_count": len(chunk.orig_page_indices),
+            "upload_name": safe_upload_filename(doc_path),
+        }
+        if model_version is not None:
+            extract_kwargs["model_version"] = model_version
         return client.extract(
             chunk.chunk_path,
-            is_ocr=is_ocr,
-            file_size_bytes=chunk.size_bytes,
-            page_count=len(chunk.orig_page_indices),
+            **extract_kwargs,
         )
 
     def _respect_flash_cooldown(self) -> None:
@@ -965,7 +1323,11 @@ class MineruCloudParser:
                 remapped = remap_text_items(parsed.text_items, chunk.orig_page_indices)
                 all_items.extend(remapped)
                 chunk_texts.append(parsed.cleaned_text)
-                if local_page_texts and remapped:
+                if local_page_texts and parsed.page_texts:
+                    cloud_page_texts.update(
+                        remap_page_texts(parsed.page_texts, chunk.orig_page_indices),
+                    )
+                elif local_page_texts and remapped:
                     cloud_page_texts.update(
                         extract_page_texts_from_items(
                             remapped,
@@ -1145,6 +1507,12 @@ class MineruCloudParser:
         return self._archive_path
 
     def get_thumbnail(self, document_path: Path, mime_type: str) -> Path:
+        if self._archive_path is None and is_image_mime(mime_type):
+            return make_image_thumbnail_webp(
+                Path(document_path),
+                self._tempdir / "convert.webp",
+            )
+
         from documents.parsers import make_thumbnail_from_pdf
 
         target = self._archive_path or Path(document_path)

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "paperless-ngx-mineru-cloud-plugin"
 dynamic = ["version"]
-description = "Paperless-ngx 3.x PDF parser plugin powered by MinerU official cloud API (supports both token-free Flash and token-authenticated v4 Precision modes)"
+description = "Paperless-ngx 3.x PDF and image parser plugin powered by MinerU official cloud API (supports both token-free Flash and token-authenticated v4 Precision modes)"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -16,6 +16,7 @@ keywords = [
     "paperless-ngx",
     "mineru",
     "pdf",
+    "image",
     "ocr",
     "parser",
     "plugin",
@@ -43,12 +44,18 @@ textlayer = [
     "ocrmypdf>=16",
     "pdfminer.six>=20231228",
 ]
+images = [
+    "pillow>=10",
+    "img2pdf>=0.5",
+]
 dev = [
     "pytest>=8",
     "respx>=0.21",
     "ruff>=0.6",
     "ocrmypdf>=16",
     "pdfminer.six>=20231228",
+    "pillow>=10",
+    "img2pdf>=0.5",
 ]
 
 [project.urls]

@@ -20,11 +20,12 @@ from paperless_mineru_cloud.errors import MineruConfigError
 def test_defaults_with_empty_env() -> None:
     cfg = MineruCloudConfig.from_env({})
     assert cfg.enabled is True
+    assert cfg.images_enabled is True
     assert cfg.token == ""
     assert cfg.mode == "auto"
     assert cfg.resolve_mode() == "flash"
     assert cfg.supports_archive_text_layer is False
-    assert cfg.model == "vlm"
+    assert cfg.model == "hybrid"
     assert cfg.ocr == "auto"
     assert cfg.language == "ch"
     assert cfg.enable_formula is True
@@ -119,7 +120,7 @@ def test_invalid_env_values_fall_back_safely() -> None:
     )
     assert cfg.enabled is True
     assert cfg.mode == "auto"
-    assert cfg.model == "vlm"
+    assert cfg.model == "hybrid"
     assert cfg.score == 20
     assert cfg.timeout == 5.0
     assert cfg.max_retries == 0
@@ -161,10 +162,14 @@ def test_profiles_and_token_file_hot_reload(tmp_path: Path) -> None:
         {
             "PAPERLESS_MINERU_CLOUD_PROFILE": "free-max",
             "PAPERLESS_MINERU_CLOUD_STRIP_OWNER_PASSWORD": "true",
+            "PAPERLESS_MINERU_CLOUD_IMAGES_ENABLED": "false",
+            "PAPERLESS_MINERU_CLOUD_MODEL": "pipeline",
         },
     )
     assert cfg_free.chunk_enabled is True
     assert cfg_free.page_filter == "auto"
     assert cfg_free.strip_owner_password is True
+    assert cfg_free.images_enabled is False
+    assert cfg_free.model == "pipeline"
     assert cfg_free.effective_max_total_pages("flash") == 60
     assert cfg_free.effective_max_chunks("flash") == 4

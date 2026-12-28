@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pikepdf
 
+from .pdf_prep import is_text_garbled
 from .result_parser import TextItem
 
 logger = logging.getLogger("paperless.parsing.mineru_cloud")
@@ -230,7 +231,7 @@ def _page_ops(geo: _PageGeometry, font_name: str, items: Iterable[TextItem]) -> 
 
 
 def pages_with_text(pdf_path: Path, *, min_chars: int = 20) -> set[int]:
-    """Return 0-based page indices that already contain usable embedded text."""
+    """Return 0-based page indices that already contain usable, non-garbled embedded text."""
     try:
         from pdfminer.high_level import extract_pages
         from pdfminer.layout import LTTextContainer
@@ -240,13 +241,14 @@ def pages_with_text(pdf_path: Path, *, min_chars: int = 20) -> set[int]:
     existing: set[int] = set()
     try:
         for idx, page_layout in enumerate(extract_pages(str(pdf_path))):
-            chars = 0
+            parts: list[str] = []
             for element in page_layout:
                 if isinstance(element, LTTextContainer):
-                    chars += len("".join(element.get_text().split()))
-                    if chars >= min_chars:
-                        existing.add(idx)
-                        break
+                    parts.append(element.get_text())
+            page_text = "\n".join(parts)
+            chars = len("".join(page_text.split()))
+            if chars >= min_chars and not is_text_garbled(page_text):
+                existing.add(idx)
     except Exception as exc:
         logger.debug("Skipping per-page embedded text check for %s: %s", pdf_path.name, exc)
     return existing

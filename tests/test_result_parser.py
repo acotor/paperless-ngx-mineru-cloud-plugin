@@ -164,3 +164,24 @@ def test_extract_page_texts_from_items_preserves_block_paragraphs() -> None:
     ]
     pages = extract_page_texts_from_items(items, output_format="markdown")
     assert pages[0] == "Line 1\nLine 2\n\nBlock 2"
+
+
+def test_parse_precision_zip_builds_per_page_gfm_from_content_list() -> None:
+    content_list = [
+        {"type": "discarded", "page_idx": 0, "text": "Repeated Header 1"},
+        {"type": "text", "page_idx": 0, "text_level": 1, "text": "Warranty Card"},
+        {"type": "text", "page_idx": 0, "text": "Continuous paragraph without line breaks."},
+        {
+            "type": "table",
+            "page_idx": 1,
+            "table_body": "<table><tr><td>Model</td><td>T1</td></tr>"
+            "<tr><td>Status</td><td>OK</td></tr></table>",
+        },
+    ]
+    z = make_precision_zip(markdown="# Warranty Card", content_list=content_list)
+    parsed = parse_precision_zip(z, content_format="markdown")
+    assert 0 in parsed.page_texts and 1 in parsed.page_texts
+    assert "Repeated Header" not in parsed.page_texts[0]
+    assert "# Warranty Card" in parsed.page_texts[0]
+    assert "Continuous paragraph without line breaks." in parsed.page_texts[0]
+    assert "| Model | T1 |\n| --- | --- |\n| Status | OK |" in parsed.page_texts[1]

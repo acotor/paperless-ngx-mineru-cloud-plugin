@@ -22,18 +22,35 @@ def test_protocol_metadata_and_supported_mime_types() -> None:
     assert MineruCloudParser.author
     assert MineruCloudParser.url
     assert MineruCloudParser.uses_remote_service is True
-    assert MineruCloudParser.supported_mime_types() == {"application/pdf": ".pdf"}
+    supported = MineruCloudParser.supported_mime_types()
+    assert supported["application/pdf"] == ".pdf"
+    assert supported["image/jpeg"] == ".jpg"
+    assert supported["image/png"] == ".png"
+    assert supported["image/webp"] == ".webp"
+    assert supported["image/tiff"] == ".tif"
 
 
 def test_score_routing_and_preflight_limits(
     monkeypatch: pytest.MonkeyPatch,
     make_pdf: Any,
+    tmp_path: Path,
 ) -> None:
+    from PIL import Image
+
     small_pdf = make_pdf("small.pdf", pages=2)
     large_flash_pdf = make_pdf("large.pdf", pages=25)
+    sample_png = tmp_path / "a.png"
+    Image.new("RGB", (200, 150), color=(255, 255, 255)).save(sample_png, format="PNG")
 
-    # Non-PDF always declined
-    assert MineruCloudParser.score("image/png", "a.png", small_pdf) is None
+    # Unsupported MIME always declined
+    assert MineruCloudParser.score("application/msword", "a.doc", small_pdf) is None
+
+    # Supported image accepted by default, declined when IMAGES_ENABLED=false
+    monkeypatch.setenv("PAPERLESS_MINERU_CLOUD_IMAGES_ENABLED", "true")
+    assert MineruCloudParser.score("image/png", "a.png", sample_png) == 20
+    monkeypatch.setenv("PAPERLESS_MINERU_CLOUD_IMAGES_ENABLED", "false")
+    assert MineruCloudParser.score("image/png", "a.png", sample_png) is None
+    monkeypatch.setenv("PAPERLESS_MINERU_CLOUD_IMAGES_ENABLED", "true")
 
     # Disabled via env
     monkeypatch.setenv("PAPERLESS_MINERU_CLOUD_ENABLED", "false")
@@ -493,8 +510,10 @@ def test_parse_precision_batch_chunk_remaps_archive_coordinates(
             is_ocr: bool,
             upload_names: list[str] | None = None,
             allow_partial_failures: bool = False,
+            model_version: str | None = None,
         ) -> list[CloudExtractResult]:
             assert len(pdf_paths) == 2
+            assert model_version == "vlm"
             return [
                 CloudExtractResult(mode="precision", task_id="t1", zip_bytes=z1),
                 CloudExtractResult(mode="precision", task_id="t2", zip_bytes=z2),
@@ -524,3 +543,198 @@ def test_parse_precision_batch_chunk_remaps_archive_coordinates(
         assert "ChunkOnePage0" in p0_txt
         assert "ChunkTwoPage3" in p3_txt
     assert store.load().estimated_pages_used == 4
+
+
+def test_parse_image_precision_produces_searchable_archive_and_flash_thumbnail(
+    stub_paperless: dict[str, Any],
+    tmp_path: Path,
+) -> None:
+    from pdfminer.high_level import extract_text
+    from PIL import Image
+
+    from paperless_mineru_cloud.state import StateStore
+
+    img_path = tmp_path / "receipt.jpg"
+    im = Image.new("RGB", (400, 200), color=(255, 255, 255))
+    exif = im.getexif()
+    exif[274] = 6  # Rotate 90 CW
+    im.save(img_path, format="JPEG", exif=exif, dpi=(150, 150))
+
+    z = make_precision_zip(
+        markdown="# Store Receipt\n\nTotal: 88.00",
+        content_list=[
+            {
+                "type": "text",
+                "page_idx": 0,
+                "bbox": [100, 100, 800, 180],
+                "text": "Store Receipt Total 88.00",
+            },
+        ],
+    )
+    calls: list[dict[str, Any]] = []
+
+    class _ImagePrecisionClient:
+        def extract(self, pdf_path: Path, **kwargs: Any) -> CloudExtractResult:
+            calls.append(dict(kwargs))
+            assert pdf_path.suffix == ".pdf"
+            return CloudExtractResult(mode="precision", task_id="img-1", zip_bytes=z)
+
+    cfg = MineruCloudConfig(token="tok", mode="precision", model="hybrid", pdfa=False)
+    with MineruCloudParser(
+        config=cfg,
+        client=_ImagePrecisionClient(),  # type: ignore[arg-type]
+        state_store=StateStore(tmp_path / "st_img"),
+    ) as parser:
+        parser.parse(img_path, "image/jpeg", produce_archive=True)
+        assert calls[0]["is_ocr"] is True
+        assert calls[0]["model_version"] == "vlm"
+        assert calls[0]["upload_name"] == "receipt.pdf"
+        assert "Store Receipt" in (parser.get_text() or "")
+        archive = parser.get_archive_path()
+        assert archive is not None and archive.is_file()
+        assert "Store Receipt Total 88.00" in " ".join(extract_text(str(archive)).split())
+        thumb = parser.get_thumbnail(img_path, "image/jpeg")
+        assert thumb.is_file()
+
+    # Flash mode image: no archive PDF, WebP thumbnail generated directly from image
+    class _ImageFlashClient:
+        def extract(self, pdf_path: Path, **kwargs: Any) -> CloudExtractResult:
+            return CloudExtractResult(mode="flash", task_id="img-f1", markdown="Flash Photo Text")
+
+    with MineruCloudParser(
+        config=MineruCloudConfig(mode="flash"),
+        client=_ImageFlashClient(),  # type: ignore[arg-type]
+        state_store=StateStore(tmp_path / "st_img_f"),
+    ) as parser_f:
+        parser_f.parse(img_path, "image/jpeg", produce_archive=False)
+        assert parser_f.get_text() == "Flash Photo Text"
+        assert parser_f.get_archive_path() is None
+        thumb_f = parser_f.get_thumbnail(img_path, "image/jpeg")
+        assert thumb_f.is_file()
+
+
+def test_parse_hybrid_model_routes_digital_to_pipeline_and_scanned_or_garbled_to_vlm(
+    stub_paperless: dict[str, Any],
+    tmp_path: Path,
+) -> None:
+    from pdfminer.high_level import extract_text
+
+    from paperless_mineru_cloud.result_parser import TextItem
+    from paperless_mineru_cloud.state import StateStore
+    from paperless_mineru_cloud.textlayer import add_text_layer
+
+    # 3-page PDF: p0 clean digital, p1 blank scan, p2 garbled (cid:xxx) pseudo-digital
+    base = make_blank_pdf(tmp_path / "hyb_base.pdf", pages=3)
+    hyb = tmp_path / "hyb_mixed.pdf"
+    p0_clean = "Clean native digital page with exact model T1 and URL example.com."
+    p2_garbled = " ".join(f"(cid:{i})" for i in range(1, 25))
+    add_text_layer(
+        base,
+        [
+            TextItem(page_idx=0, bbox=(0.1, 0.1, 0.9, 0.2), text=p0_clean, single_line=True),
+            TextItem(page_idx=2, bbox=(0.1, 0.1, 0.9, 0.2), text=p2_garbled, single_line=True),
+        ],
+        hyb,
+    )
+
+    z_pipe = make_precision_zip(
+        markdown="Pipeline Clean Page 0",
+        content_list=[
+            {
+                "type": "text",
+                "page_idx": 0,
+                "bbox": [100, 100, 800, 180],
+                "text": "Pipeline Clean Page 0",
+            },
+        ],
+    )
+    z_vlm = make_precision_zip(
+        markdown="VLM Scan Page 1\n\nVLM Garbled Page 2",
+        content_list=[
+            {
+                "type": "text",
+                "page_idx": 0,
+                "bbox": [100, 100, 800, 180],
+                "text": "VLM Scan Page 1",
+            },
+            {
+                "type": "text",
+                "page_idx": 1,
+                "bbox": [100, 100, 800, 180],
+                "text": "VLM Garbled Page 2",
+            },
+        ],
+    )
+
+    recorded: list[tuple[str | None, bool, int]] = []
+
+    class _HybridClient:
+        def extract_precision_batch(
+            self,
+            pdf_paths: list[Path],
+            *,
+            is_ocr: bool,
+            upload_names: list[str] | None = None,
+            allow_partial_failures: bool = False,
+            model_version: str | None = None,
+        ) -> list[CloudExtractResult]:
+            import pikepdf
+
+            with pikepdf.open(pdf_paths[0]) as p:
+                n_pages = len(p.pages)
+            recorded.append((model_version, is_ocr, n_pages))
+            if model_version == "pipeline":
+                return [CloudExtractResult(mode="precision", task_id="h-pipe", zip_bytes=z_pipe)]
+            return [CloudExtractResult(mode="precision", task_id="h-vlm", zip_bytes=z_vlm)]
+
+    cfg = MineruCloudConfig(
+        token="tok",
+        mode="precision",
+        model="hybrid",
+        page_filter="off",
+        skip_born_digital=False,
+        pdfa=False,
+    )
+    with MineruCloudParser(
+        config=cfg,
+        client=_HybridClient(),  # type: ignore[arg-type]
+        state_store=StateStore(tmp_path / "st_hyb"),
+    ) as parser:
+        parser.parse(hyb, "application/pdf", produce_archive=True)
+        # Group 1: p0 (1 clean digital page) -> pipeline + is_ocr=False
+        # Group 2: p1 + p2 (1 blank + 1 garbled) -> vlm + is_ocr=True
+        assert recorded == [("pipeline", False, 1), ("vlm", True, 2)]
+        text = parser.get_text() or ""
+        assert (
+            text.index("Pipeline Clean Page 0")
+            < text.index("VLM Scan Page 1")
+            < text.index("VLM Garbled Page 2")
+        )
+        archive = parser.get_archive_path()
+        assert archive is not None and archive.is_file()
+        # Archive has VLM text layer overlaid on p1 and p2 (garbled), while p0 keeps native text
+        assert "VLM Scan Page 1" in extract_text(str(archive), page_numbers=[1])
+        assert "VLM Garbled Page 2" in extract_text(str(archive), page_numbers=[2])
+        assert "Clean native digital page" in extract_text(str(archive), page_numbers=[0])
+
+
+def test_parse_garbled_pdf_not_skipped_when_skip_born_digital_true(
+    stub_paperless: dict[str, Any],
+    make_pdf: Any,
+) -> None:
+    pdf_path = make_pdf("pseudo.pdf", pages=1)
+    stub_paperless["born_digital"] = True
+    stub_paperless["embedded_text"] = " ".join(f"(cid:{i})" for i in range(1, 25))
+
+    called: list[bool] = []
+
+    class _FlashStub:
+        def extract(self, *args: Any, **kwargs: Any) -> CloudExtractResult:
+            called.append(kwargs["is_ocr"])
+            return CloudExtractResult(mode="flash", task_id="f-garb", markdown="Recovered OCR")
+
+    cfg = MineruCloudConfig(mode="flash", skip_born_digital=True, page_filter="off")
+    with MineruCloudParser(config=cfg, client=_FlashStub()) as parser:  # type: ignore[arg-type]
+        parser.parse(pdf_path, "application/pdf", produce_archive=False)
+        assert called == [True]
+        assert parser.get_text() == "Recovered OCR"

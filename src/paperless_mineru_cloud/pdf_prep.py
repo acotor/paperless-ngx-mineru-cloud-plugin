@@ -30,6 +30,7 @@ class PageTextInfo:
     page_idx: int
     text: str
     is_born_digital: bool
+    is_garbled: bool = False
 
 
 @dataclass(frozen=True)
@@ -42,6 +43,58 @@ class PdfChunk:
 
 
 _SAFE_ASCII_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,60}\.pdf$")
+_CID_MARKER = re.compile(r"\(cid:\d+\)")
+_COMMON_READABLE_PUNCT = frozenset(
+    "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"
+    "，。、；：？！“”‘’（）【】《》「」『』〈〉—…·～￥€£§℃℉°±×÷≤≥≠≈•●○◆■□▲△✓✔✕✖"
+)
+
+
+def is_text_garbled(text: str) -> bool:
+    """Detect broken-encoding / missing-ToUnicode pseudo-born-digital PDF text.
+
+    Uses conservative, zero-dependency heuristics targeting ``(cid:xxx)`` font
+    mapping failures, Unicode replacement/PUA/control characters, and severe
+    non-language symbol corruption so garbled pages route to OCR/VLM instead of
+    being kept as broken native text.
+    """
+    if not text:
+        return False
+    compact = "".join(text.split())
+    total = len(compact)
+    if total == 0:
+        return False
+
+    # 1. Missing ToUnicode CMap -> pdfminer emits "(cid:123)" placeholders
+    cid_matches = _CID_MARKER.findall(text)
+    if len(cid_matches) >= 3:
+        cid_chars = sum(len(m) for m in cid_matches)
+        if cid_chars / total >= 0.05:
+            return True
+
+    # 2. Replacement char U+FFFD, Private Use Area (PUA), or raw control chars
+    bad_chars = 0
+    for ch in compact:
+        cp = ord(ch)
+        if (
+            cp == 0xFFFD
+            or 0xE000 <= cp <= 0xF8FF
+            or 0xF0000 <= cp <= 0xFFFFD
+            or 0x100000 <= cp <= 0x10FFFD
+            or cp < 0x20
+            or 0x7F <= cp <= 0x9F
+        ):
+            bad_chars += 1
+    if bad_chars >= 3 and (bad_chars / total) >= 0.05:
+        return True
+
+    # 3. Severe gibberish: very low ratio of readable letters/digits/common punctuation
+    if total >= 20:
+        valid = sum(1 for ch in compact if ch.isalnum() or ch in _COMMON_READABLE_PUNCT)
+        if (valid / total) < 0.45:
+            return True
+
+    return False
 
 
 def safe_upload_filename(source: Path, *, chunk_index: int | None = None) -> str:
@@ -126,11 +179,13 @@ def analyze_pages(pdf_path: Path, *, min_chars: int = 20) -> list[PageTextInfo]:
             raw_page = "\n".join(p.strip() for p in parts if p.strip())
             page_text = normalize_native_text(raw_page)
             char_count = len("".join(page_text.split()))
+            garbled = char_count >= min_chars and is_text_garbled(page_text)
             results.append(
                 PageTextInfo(
                     page_idx=idx,
                     text=page_text,
-                    is_born_digital=char_count >= min_chars,
+                    is_born_digital=(char_count >= min_chars and not garbled),
+                    is_garbled=garbled,
                 ),
             )
     except Exception as exc:
@@ -143,6 +198,14 @@ def analyze_pages(pdf_path: Path, *, min_chars: int = 20) -> list[PageTextInfo]:
     # Pad if pdfminer stopped early on any trailing blank page
     while len(results) < total_pages:
         results.append(PageTextInfo(page_idx=len(results), text="", is_born_digital=False))
+
+    garbled_count = sum(1 for info in results if info.is_garbled)
+    if garbled_count > 0:
+        logger.info(
+            "Detected %d garbled/pseudo-born-digital page(s) in '%s'; treating as scan for OCR.",
+            garbled_count,
+            pdf_path.name,
+        )
     return results
 
 

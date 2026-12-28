@@ -11,7 +11,7 @@ from typing import Any
 
 import httpx
 
-from .config import EffectiveMode, MineruCloudConfig
+from .config import ApiModelVersion, EffectiveMode, MineruCloudConfig
 from .errors import (
     TOKEN_MANAGEMENT_URL,
     MineruAuthError,
@@ -154,6 +154,7 @@ class MineruCloudClient:
         file_size_bytes: int | None = None,
         page_count: int | None = None,
         upload_name: str | None = None,
+        model_version: ApiModelVersion | None = None,
     ) -> CloudExtractResult:
         """Extract a single PDF using the configured mode and optional quota fallback."""
         effective_mode = self._config.resolve_mode()
@@ -161,7 +162,12 @@ class MineruCloudClient:
             return self.extract_flash(pdf_path, is_ocr=is_ocr, upload_name=upload_name)
 
         try:
-            return self.extract_precision(pdf_path, is_ocr=is_ocr, upload_name=upload_name)
+            return self.extract_precision(
+                pdf_path,
+                is_ocr=is_ocr,
+                upload_name=upload_name,
+                model_version=model_version,
+            )
         except MineruQuotaExceededError as exc:
             if (
                 self._config.mode == "auto"
@@ -186,6 +192,7 @@ class MineruCloudClient:
         *,
         is_ocr: bool,
         upload_name: str | None = None,
+        model_version: ApiModelVersion | None = None,
     ) -> CloudExtractResult:
         """Upload, poll, and download the result ZIP for one PDF via MinerU v4."""
         names = [upload_name] if upload_name is not None else None
@@ -194,6 +201,7 @@ class MineruCloudClient:
             is_ocr=is_ocr,
             upload_names=names,
             allow_partial_failures=False,
+            model_version=model_version,
         )
         return results[0]
 
@@ -204,6 +212,7 @@ class MineruCloudClient:
         is_ocr: bool,
         upload_names: list[str] | None = None,
         allow_partial_failures: bool = False,
+        model_version: ApiModelVersion | None = None,
     ) -> list[CloudExtractResult]:
         """Submit one or more PDF chunks in a single MinerU v4 batch and download ZIPs."""
         if not pdf_paths:
@@ -235,9 +244,12 @@ class MineruCloudClient:
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
         }
+        resolved_model: ApiModelVersion = model_version or (
+            "vlm" if self._config.model == "hybrid" else self._config.model
+        )
         payload: dict[str, Any] = {
             "files": [{"name": name, "is_ocr": is_ocr} for name in names],
-            "model_version": self._config.model,
+            "model_version": resolved_model,
             "enable_formula": self._config.enable_formula,
             "enable_table": self._config.enable_table,
             "language": self._config.language,

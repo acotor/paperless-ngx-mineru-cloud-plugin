@@ -11,6 +11,7 @@ from paperless_mineru_cloud.errors import MineruFileLimitError, MineruInvalidDoc
 from paperless_mineru_cloud.pdf_prep import (
     analyze_pages,
     build_pdf_chunks,
+    is_text_garbled,
     normalize_native_text,
     prepare_upload_copy,
     safe_upload_filename,
@@ -23,6 +24,45 @@ from tests.conftest import make_blank_pdf
 def test_normalize_native_text_collapses_tabs_and_spaces() -> None:
     raw = "  Powered\tby\t\t26   Tera-Operations  \n\tSecond\tline  \n"
     assert normalize_native_text(raw) == "Powered by 26 Tera-Operations\nSecond line"
+
+
+def test_is_text_garbled_detects_cid_pua_and_gibberish_without_false_positives() -> None:
+    # Clean bilingual / technical / RoHS table text -> False
+    assert is_text_garbled("") is False
+    assert is_text_garbled("Aqara温湿度传感器 T1 是一款基于 Zigbee 3.0 的设备。") is False
+    assert is_text_garbled("| 部件 | Pb | Hg |\n| --- | --- | --- |\n| PCB | × | ○ |") is False
+    assert is_text_garbled("Defaults to $0 \\mathrm{~Pa}$ and $-10^{\\circ}\\mathrm{C}$.") is False
+
+    # Broken /ToUnicode CMap -> (cid:xxx) placeholders -> True
+    cid_text = " ".join(f"(cid:{i})" for i in range(1, 20))
+    assert is_text_garbled(cid_text) is True
+
+    # Replacement chars & Private Use Area glyphs -> True
+    assert is_text_garbled("Hello " + "\ufffd" * 10 + " world") is True
+    assert is_text_garbled("Normal " + "\ue001\ue002\ue003\ue004\ue005" * 3) is True
+
+    # Severe non-language symbol gibberish -> True
+    assert is_text_garbled("❏❐❑❒❖❘❙❚❝❞" * 5) is True
+
+
+def test_analyze_pages_marks_garbled_page_as_not_born_digital(tmp_path: Path) -> None:
+    base = make_blank_pdf(tmp_path / "garbled_base.pdf", pages=2)
+    doc = tmp_path / "garbled.pdf"
+    clean_text = "This page has completely normal readable digital text for testing."
+    garbled_text = " ".join(f"(cid:{i})" for i in range(1, 25))
+    add_text_layer(
+        base,
+        [
+            TextItem(page_idx=0, bbox=(0.1, 0.1, 0.9, 0.2), text=clean_text, single_line=True),
+            TextItem(page_idx=1, bbox=(0.1, 0.1, 0.9, 0.2), text=garbled_text, single_line=True),
+        ],
+        doc,
+    )
+
+    infos = analyze_pages(doc, min_chars=20)
+    assert len(infos) == 2
+    assert infos[0].is_born_digital is True and infos[0].is_garbled is False
+    assert infos[1].is_born_digital is False and infos[1].is_garbled is True
 
 
 def test_safe_upload_filename_preserves_ascii_and_normalizes_special_names() -> None:
