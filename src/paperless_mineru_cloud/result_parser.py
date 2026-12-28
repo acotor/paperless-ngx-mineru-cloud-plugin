@@ -31,6 +31,7 @@ _ITALIC_PATTERN = re.compile(r"(?<!\*)\*([^*\n]+)\*(?!\*)")
 _INLINE_CODE_PATTERN = re.compile(r"`([^`\n]+)`")
 _DISPLAY_MATH_PATTERN = re.compile(r"\$\$(.*?)\$\$", re.DOTALL)
 _INLINE_MATH_PATTERN = re.compile(r"(?<!\$)\$([^$\n]+)\$(?!\$)")
+_EMPTY_HEADING_PATTERN = re.compile(r"^\s*#{1,6}\s*$", re.MULTILINE)
 _MULTI_BLANK_PATTERN = re.compile(r"\n{3,}")
 
 
@@ -96,21 +97,32 @@ class _TableHTMLParser(HTMLParser):
         else:
             self._loose_parts.append(data)
 
-    def get_text(self) -> str:
+    def get_text(self, *, as_markdown: bool = False) -> str:
         if self._rows:
+            if as_markdown:
+                width = max(len(row) for row in self._rows)
+                if width > 0:
+                    normalized = [
+                        [cell.replace("|", r"\|") for cell in row] + [""] * (width - len(row))
+                        for row in self._rows
+                    ]
+                    header = "| " + " | ".join(normalized[0]) + " |"
+                    separator = "| " + " | ".join("---" for _ in range(width)) + " |"
+                    body = ["| " + " | ".join(row) + " |" for row in normalized[1:]]
+                    return "\n".join([header, separator, *body])
             lines = [" | ".join(cell for cell in row if cell) for row in self._rows]
             return "\n".join(line for line in lines if line)
         return " ".join("".join(self._loose_parts).split())
 
 
-def html_to_text(html: str) -> str:
-    """Convert an HTML fragment (especially MinerU HTML tables) to clean text."""
+def html_to_text(html: str, *, as_markdown: bool = False) -> str:
+    """Convert an HTML fragment (especially MinerU HTML tables) to text or GFM table."""
     if not html:
         return ""
     parser = _TableHTMLParser()
     parser.feed(html)
     parser.close()
-    text = parser.get_text()
+    text = parser.get_text(as_markdown=as_markdown)
     if text:
         return text
     return " ".join(_HTML_TAG_PATTERN.sub(" ", html).split())
@@ -135,12 +147,17 @@ def clean_markdown(
         return ""
 
     text = markdown.replace("\r\n", "\n").replace("\r", "\n")
-    # Convert embedded HTML tables to readable row/cell lines.
-    text = _HTML_TABLE_PATTERN.sub(lambda m: f"\n{html_to_text(m.group(0))}\n", text)
+    as_gfm_table = output_format == "markdown"
+    # Convert embedded HTML tables to GFM Markdown tables (markdown) or readable rows (text).
+    text = _HTML_TABLE_PATTERN.sub(
+        lambda m: f"\n{html_to_text(m.group(0), as_markdown=as_gfm_table)}\n",
+        text,
+    )
     # Remove meaningless local ZIP image references like ![](images/abc.jpg)
     # and Flash API placeholder comments like <!-- image-->.
     text = _IMG_PATTERN.sub(_replace_image, text)
     text = _HTML_COMMENT_PATTERN.sub("", text)
+    text = _EMPTY_HEADING_PATTERN.sub("", text)
 
     if output_format == "text":
         text = _FENCE_PATTERN.sub("", text)
@@ -154,6 +171,7 @@ def clean_markdown(
         text = _DISPLAY_MATH_PATTERN.sub(lambda m: m.group(1).strip(), text)
         text = _INLINE_MATH_PATTERN.sub(r"\1", text)
         text = _HTML_TAG_PATTERN.sub(" ", text)
+        text = re.sub(r"\\([*_~%$#])", r"\1", text)
 
     lines = [line.rstrip() for line in text.split("\n")]
     text = "\n".join(lines)
@@ -471,3 +489,50 @@ def parse_precision_zip(
         cleaned_text=cleaned_text,
         text_items=text_items,
     )
+
+
+def remap_text_items(
+    items: list[TextItem],
+    orig_page_indices: list[int],
+) -> list[TextItem]:
+    """Remap chunk-local 0-based ``page_idx`` values back to original PDF page indices."""
+    remapped: list[TextItem] = []
+    for item in items:
+        if 0 <= item.page_idx < len(orig_page_indices):
+            remapped.append(
+                TextItem(
+                    page_idx=orig_page_indices[item.page_idx],
+                    bbox=item.bbox,
+                    text=item.text,
+                    single_line=item.single_line,
+                    block_no=item.block_no,
+                ),
+            )
+    return remapped
+
+
+def extract_page_texts_from_items(
+    items: list[TextItem],
+    *,
+    output_format: Literal["markdown", "text"] = "markdown",
+) -> dict[int, str]:
+    """Group ``TextItem`` texts by ``page_idx``, separating distinct blocks with blank lines."""
+    by_page: dict[int, list[TextItem]] = {}
+    for item in items:
+        if item.text.strip():
+            by_page.setdefault(item.page_idx, []).append(item)
+
+    result: dict[int, str] = {}
+    for page_idx, page_items in by_page.items():
+        chunks: list[str] = []
+        prev_block: int | None = None
+        for item in page_items:
+            if prev_block is not None:
+                chunks.append("\n" if item.block_no == prev_block else "\n\n")
+            chunks.append(item.text.strip())
+            prev_block = item.block_no
+        raw_page = "".join(chunks)
+        cleaned = clean_markdown(raw_page, output_format=output_format)
+        if cleaned:
+            result[page_idx] = cleaned
+    return result

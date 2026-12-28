@@ -9,7 +9,7 @@ description = "Paperless-ngx 3.x PDF parser plugin powered by MinerU official cl
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 authors = [{ name = "paperless-ngx-mineru-cloud-plugin contributors" }]
 keywords = [
     "paperless",

@@ -6,9 +6,11 @@ import logging
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 from .errors import TOKEN_MANAGEMENT_URL, MineruConfigError
+from .state import read_token_file
 
 logger = logging.getLogger("paperless.parsing.mineru_cloud")
 
@@ -23,16 +25,24 @@ FLASH_MAX_PAGES = 20
 
 Mode = Literal["auto", "precision", "flash"]
 EffectiveMode = Literal["precision", "flash"]
+Profile = Literal["simple", "free-max", "precision-bulk"]
 ModelVersion = Literal["vlm", "pipeline"]
 OcrMode = Literal["auto", "true", "false"]
 ContentFormat = Literal["markdown", "text"]
 FallbackPolicy = Literal["tesseract", "fail"]
+AuthErrorPolicy = Literal["fail", "flash", "tesseract"]
+EmptyOutputPolicy = Literal["warn", "tesseract", "fail"]
+PageFilterMode = Literal["off", "auto"]
 
 _VALID_MODES: set[str] = {"auto", "precision", "flash"}
+_VALID_PROFILES: set[str] = {"simple", "free-max", "precision-bulk"}
 _VALID_MODELS: set[str] = {"vlm", "pipeline"}
 _VALID_OCR_MODES: set[str] = {"auto", "true", "false"}
 _VALID_CONTENT_FORMATS: set[str] = {"markdown", "text"}
 _VALID_POLICIES: set[str] = {"tesseract", "fail"}
+_VALID_AUTH_POLICIES: set[str] = {"fail", "flash", "tesseract"}
+_VALID_EMPTY_POLICIES: set[str] = {"warn", "tesseract", "fail"}
+_VALID_PAGE_FILTERS: set[str] = {"off", "auto"}
 
 # Maps Paperless/Tesseract OCR language codes to MinerU language hints.
 TESSERACT_TO_MINERU_LANG: dict[str, str] = {
@@ -134,6 +144,25 @@ def _parse_int(
     return val
 
 
+def _parse_optional_int(
+    raw: str | None,
+    name: str,
+    *,
+    minimum: int | None = None,
+) -> int | None:
+    if raw is None or raw.strip() == "":
+        return None
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        logger.warning("Invalid integer for %s=%r; ignoring override", name, raw)
+        return None
+    if minimum is not None and val < minimum:
+        logger.warning("%s=%d is below minimum %d; clamping to %d", name, val, minimum, minimum)
+        return minimum
+    return val
+
+
 def _parse_float(
     raw: str | None,
     default: float,
@@ -160,7 +189,10 @@ class MineruCloudConfig:
 
     enabled: bool = True
     token: str = ""
+    token_file: str = ""
+    token_warn_days: int = 14
     mode: Mode = "auto"
+    profile: Profile = "simple"
     quota_fallback_to_flash: bool = True
     model: ModelVersion = "vlm"
     ocr: OcrMode = "auto"
@@ -169,8 +201,17 @@ class MineruCloudConfig:
     enable_table: bool = True
     content_format: ContentFormat = "markdown"
     skip_born_digital: bool = True
+    strip_owner_password: bool = False
+    page_filter: PageFilterMode = "off"
     text_layer: bool = True
     pdfa: bool = True
+    chunk_enabled: bool = False
+    max_chunks: int | None = None
+    max_total_pages: int | None = None
+    chunk_partial_fallback: FallbackPolicy = "fail"
+    flash_chunk_delay: float = 2.0
+    state_enabled: bool = True
+    max_concurrency: int | None = None
     score: int = 20
     timeout: float = 600.0
     poll_interval: float = 2.0
@@ -178,6 +219,8 @@ class MineruCloudConfig:
     max_retries: int = 3
     on_limit: FallbackPolicy = "tesseract"
     on_error: FallbackPolicy = "fail"
+    on_auth_error: AuthErrorPolicy | None = None
+    on_empty: EmptyOutputPolicy = "warn"
     precision_base_url: str = DEFAULT_PRECISION_BASE_URL
     flash_base_url: str = DEFAULT_FLASH_BASE_URL
 
@@ -189,7 +232,21 @@ class MineruCloudConfig:
         def get(key: str) -> str | None:
             return src.get(key)
 
-        token = (get("PAPERLESS_MINERU_CLOUD_TOKEN") or get("MINERU_TOKEN") or "").strip()
+        token_file = (get("PAPERLESS_MINERU_CLOUD_TOKEN_FILE") or "").strip()
+        env_token = (get("PAPERLESS_MINERU_CLOUD_TOKEN") or get("MINERU_TOKEN") or "").strip()
+
+        profile: Profile = _parse_choice(  # type: ignore[assignment]
+            get("PAPERLESS_MINERU_CLOUD_PROFILE"),
+            _VALID_PROFILES,
+            "simple",
+            "PAPERLESS_MINERU_CLOUD_PROFILE",
+        )
+
+        # Profile-driven defaults (always overridable by explicit env vars).
+        default_chunk_enabled = profile in ("free-max", "precision-bulk")
+        default_page_filter: PageFilterMode = (
+            "auto" if profile in ("free-max", "precision-bulk") else "off"
+        )
 
         explicit_lang = (get("PAPERLESS_MINERU_CLOUD_LANGUAGE") or "").strip()
         language = explicit_lang or map_paperless_language(get("PAPERLESS_OCR_LANGUAGE"))
@@ -215,13 +272,21 @@ class MineruCloudConfig:
                 True,
                 "PAPERLESS_MINERU_CLOUD_ENABLED",
             ),
-            token=token,
+            token=env_token,
+            token_file=token_file,
+            token_warn_days=_parse_int(
+                get("PAPERLESS_MINERU_CLOUD_TOKEN_WARN_DAYS"),
+                14,
+                "PAPERLESS_MINERU_CLOUD_TOKEN_WARN_DAYS",
+                minimum=0,
+            ),
             mode=_parse_choice(  # type: ignore[arg-type]
                 get("PAPERLESS_MINERU_CLOUD_MODE"),
                 _VALID_MODES,
                 "auto",
                 "PAPERLESS_MINERU_CLOUD_MODE",
             ),
+            profile=profile,
             quota_fallback_to_flash=_parse_bool(
                 get("PAPERLESS_MINERU_CLOUD_QUOTA_FALLBACK_TO_FLASH"),
                 True,
@@ -261,6 +326,17 @@ class MineruCloudConfig:
                 True,
                 "PAPERLESS_MINERU_CLOUD_SKIP_BORN_DIGITAL",
             ),
+            strip_owner_password=_parse_bool(
+                get("PAPERLESS_MINERU_CLOUD_STRIP_OWNER_PASSWORD"),
+                False,
+                "PAPERLESS_MINERU_CLOUD_STRIP_OWNER_PASSWORD",
+            ),
+            page_filter=_parse_choice(  # type: ignore[arg-type]
+                get("PAPERLESS_MINERU_CLOUD_PAGE_FILTER"),
+                _VALID_PAGE_FILTERS,
+                default_page_filter,
+                "PAPERLESS_MINERU_CLOUD_PAGE_FILTER",
+            ),
             text_layer=_parse_bool(
                 get("PAPERLESS_MINERU_CLOUD_TEXT_LAYER"),
                 True,
@@ -270,6 +346,43 @@ class MineruCloudConfig:
                 get("PAPERLESS_MINERU_CLOUD_PDFA"),
                 True,
                 "PAPERLESS_MINERU_CLOUD_PDFA",
+            ),
+            chunk_enabled=_parse_bool(
+                get("PAPERLESS_MINERU_CLOUD_CHUNK_ENABLED"),
+                default_chunk_enabled,
+                "PAPERLESS_MINERU_CLOUD_CHUNK_ENABLED",
+            ),
+            max_chunks=_parse_optional_int(
+                get("PAPERLESS_MINERU_CLOUD_MAX_CHUNKS"),
+                "PAPERLESS_MINERU_CLOUD_MAX_CHUNKS",
+                minimum=1,
+            ),
+            max_total_pages=_parse_optional_int(
+                get("PAPERLESS_MINERU_CLOUD_MAX_TOTAL_PAGES"),
+                "PAPERLESS_MINERU_CLOUD_MAX_TOTAL_PAGES",
+                minimum=1,
+            ),
+            chunk_partial_fallback=_parse_choice(  # type: ignore[arg-type]
+                get("PAPERLESS_MINERU_CLOUD_CHUNK_PARTIAL_FALLBACK"),
+                _VALID_POLICIES,
+                "fail",
+                "PAPERLESS_MINERU_CLOUD_CHUNK_PARTIAL_FALLBACK",
+            ),
+            flash_chunk_delay=_parse_float(
+                get("PAPERLESS_MINERU_CLOUD_FLASH_CHUNK_DELAY"),
+                2.0,
+                "PAPERLESS_MINERU_CLOUD_FLASH_CHUNK_DELAY",
+                minimum=0.0,
+            ),
+            state_enabled=_parse_bool(
+                get("PAPERLESS_MINERU_CLOUD_STATE_ENABLED"),
+                True,
+                "PAPERLESS_MINERU_CLOUD_STATE_ENABLED",
+            ),
+            max_concurrency=_parse_optional_int(
+                get("PAPERLESS_MINERU_CLOUD_MAX_CONCURRENCY"),
+                "PAPERLESS_MINERU_CLOUD_MAX_CONCURRENCY",
+                minimum=0,
             ),
             score=_parse_int(
                 get("PAPERLESS_MINERU_CLOUD_SCORE"),
@@ -303,29 +416,54 @@ class MineruCloudConfig:
                 "fail",
                 "PAPERLESS_MINERU_CLOUD_ON_ERROR",
             ),
+            on_auth_error=(
+                _parse_choice(  # type: ignore[arg-type]
+                    get("PAPERLESS_MINERU_CLOUD_ON_AUTH_ERROR"),
+                    _VALID_AUTH_POLICIES,
+                    "fail",
+                    "PAPERLESS_MINERU_CLOUD_ON_AUTH_ERROR",
+                )
+                if (get("PAPERLESS_MINERU_CLOUD_ON_AUTH_ERROR") or "").strip()
+                else None
+            ),
+            on_empty=_parse_choice(  # type: ignore[arg-type]
+                get("PAPERLESS_MINERU_CLOUD_ON_EMPTY"),
+                _VALID_EMPTY_POLICIES,
+                "warn",
+                "PAPERLESS_MINERU_CLOUD_ON_EMPTY",
+            ),
             precision_base_url=precision_url,
             flash_base_url=flash_url,
         )
 
+    def resolve_token(self) -> str:
+        """Resolve the active API token (hot-reloading ``token_file`` when configured)."""
+        if self.token_file:
+            file_token = read_token_file(Path(self.token_file))
+            if file_token:
+                return file_token
+        return self.token
+
     def resolve_mode(self) -> EffectiveMode:
         """Resolve configured mode to ``'precision'`` or ``'flash'``."""
+        active_token = self.resolve_token()
         if self.mode == "flash":
             return "flash"
         if self.mode == "precision":
-            if not self.token:
+            if not active_token:
                 raise MineruConfigError(
                     "PAPERLESS_MINERU_CLOUD_MODE is set to 'precision' but no API token is set.",
                     code="MISSING_TOKEN",
                     stage="config",
                     hint=(
                         f"Obtain a free token at {TOKEN_MANAGEMENT_URL} and set "
-                        "PAPERLESS_MINERU_CLOUD_TOKEN (or MINERU_TOKEN), or switch "
-                        "PAPERLESS_MINERU_CLOUD_MODE=auto / flash."
+                        "PAPERLESS_MINERU_CLOUD_TOKEN_FILE / PAPERLESS_MINERU_CLOUD_TOKEN "
+                        "(or MINERU_TOKEN), or switch PAPERLESS_MINERU_CLOUD_MODE=auto / flash."
                     ),
                 )
             return "precision"
         # auto mode
-        return "precision" if self.token else "flash"
+        return "precision" if active_token else "flash"
 
     @property
     def supports_archive_text_layer(self) -> bool:
@@ -334,18 +472,41 @@ class MineruCloudConfig:
             return False
         if self.mode == "flash":
             return False
-        return bool(self.token)
+        return bool(self.resolve_token())
+
+    def effective_on_auth_error(self) -> AuthErrorPolicy:
+        """Resolve auth error policy (inherits ``on_error`` unless explicitly set)."""
+        if self.on_auth_error is not None:
+            return self.on_auth_error
+        return self.on_error
+
+    def effective_max_chunks(self, effective_mode: EffectiveMode) -> int:
+        if self.max_chunks is not None:
+            return self.max_chunks
+        return 5 if effective_mode == "precision" else 4
+
+    def effective_max_total_pages(self, effective_mode: EffectiveMode) -> int:
+        if self.max_total_pages is not None:
+            return self.max_total_pages
+        if not self.chunk_enabled:
+            return PRECISION_MAX_PAGES if effective_mode == "precision" else FLASH_MAX_PAGES
+        return 600 if effective_mode == "precision" else 60
+
+    def effective_max_concurrency(self, effective_mode: EffectiveMode) -> int:
+        if self.max_concurrency is not None:
+            return self.max_concurrency
+        return 2 if effective_mode == "precision" else 1
 
     @staticmethod
     def limits_for_mode(effective_mode: EffectiveMode) -> tuple[int, int]:
-        """Return ``(max_bytes, max_pages)`` for the given effective mode."""
+        """Return single-request ``(max_bytes, max_pages)`` for the given effective mode."""
         if effective_mode == "precision":
             return PRECISION_MAX_BYTES, PRECISION_MAX_PAGES
         return FLASH_MAX_BYTES, FLASH_MAX_PAGES
 
     @staticmethod
     def fits_flash_limits(file_size_bytes: int | None, page_count: int | None) -> bool:
-        """Return True if known file dimensions fit within Flash API limits."""
+        """Return True if known file dimensions fit within Flash single-request limits."""
         if file_size_bytes is not None and file_size_bytes > FLASH_MAX_BYTES:
             return False
         return not (page_count is not None and page_count > FLASH_MAX_PAGES)

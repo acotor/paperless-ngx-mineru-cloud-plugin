@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from paperless_mineru_cloud.config import (
@@ -29,6 +31,7 @@ def test_defaults_with_empty_env() -> None:
     assert cfg.enable_table is True
     assert cfg.content_format == "markdown"
     assert cfg.skip_born_digital is True
+    assert cfg.strip_owner_password is False
     assert cfg.text_layer is True
     assert cfg.pdfa is True
     assert cfg.score == 20
@@ -131,3 +134,37 @@ def test_limits_and_flash_fit_check() -> None:
     assert MineruCloudConfig.fits_flash_limits(FLASH_MAX_BYTES, FLASH_MAX_PAGES) is True
     assert MineruCloudConfig.fits_flash_limits(FLASH_MAX_BYTES + 1, 1) is False
     assert MineruCloudConfig.fits_flash_limits(1024, FLASH_MAX_PAGES + 1) is False
+
+
+def test_profiles_and_token_file_hot_reload(tmp_path: Path) -> None:
+    tok_file = tmp_path / "token.txt"
+    tok_file.write_text("file-token-v1\n", encoding="utf-8")
+
+    cfg = MineruCloudConfig.from_env(
+        {
+            "PAPERLESS_MINERU_CLOUD_PROFILE": "precision-bulk",
+            "PAPERLESS_MINERU_CLOUD_TOKEN_FILE": str(tok_file),
+            "PAPERLESS_MINERU_CLOUD_TOKEN": "env-fallback",
+        },
+    )
+    assert cfg.profile == "precision-bulk"
+    assert cfg.chunk_enabled is True
+    assert cfg.page_filter == "auto"
+    assert cfg.resolve_token() == "file-token-v1"
+    assert cfg.effective_max_total_pages("precision") == 600
+
+    # Hot-update file without recreating config or restarting container
+    tok_file.write_text("file-token-v2\n", encoding="utf-8")
+    assert cfg.resolve_token() == "file-token-v2"
+
+    cfg_free = MineruCloudConfig.from_env(
+        {
+            "PAPERLESS_MINERU_CLOUD_PROFILE": "free-max",
+            "PAPERLESS_MINERU_CLOUD_STRIP_OWNER_PASSWORD": "true",
+        },
+    )
+    assert cfg_free.chunk_enabled is True
+    assert cfg_free.page_filter == "auto"
+    assert cfg_free.strip_owner_password is True
+    assert cfg_free.effective_max_total_pages("flash") == 60
+    assert cfg_free.effective_max_chunks("flash") == 4

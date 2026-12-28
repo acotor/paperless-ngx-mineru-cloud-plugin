@@ -15,6 +15,7 @@ from .config import EffectiveMode, MineruCloudConfig
 from .errors import (
     TOKEN_MANAGEMENT_URL,
     MineruAuthError,
+    MineruCloudError,
     MineruExtractFailedError,
     MineruNetworkError,
     MineruQuotaExceededError,
@@ -23,6 +24,7 @@ from .errors import (
     raise_for_api_error,
     sanitize_url,
 )
+from .pdf_prep import safe_upload_filename
 
 logger = logging.getLogger("paperless.parsing.mineru_cloud")
 
@@ -49,12 +51,13 @@ class TaskProgress:
 
 @dataclass(frozen=True)
 class CloudExtractResult:
-    """Raw artifact returned by MinerU Cloud for a single PDF."""
+    """Raw artifact returned by MinerU Cloud for a single PDF or chunk."""
 
     mode: EffectiveMode
     task_id: str
     markdown: str = ""
     zip_bytes: bytes | None = None
+    error: MineruCloudError | None = None
 
 
 def _iter_file_chunks(path: Path, chunk_size: int = _UPLOAD_CHUNK_SIZE) -> Iterator[bytes]:
@@ -150,14 +153,15 @@ class MineruCloudClient:
         is_ocr: bool,
         file_size_bytes: int | None = None,
         page_count: int | None = None,
+        upload_name: str | None = None,
     ) -> CloudExtractResult:
-        """Extract a PDF using the configured mode and optional quota fallback."""
+        """Extract a single PDF using the configured mode and optional quota fallback."""
         effective_mode = self._config.resolve_mode()
         if effective_mode == "flash":
-            return self.extract_flash(pdf_path, is_ocr=is_ocr)
+            return self.extract_flash(pdf_path, is_ocr=is_ocr, upload_name=upload_name)
 
         try:
-            return self.extract_precision(pdf_path, is_ocr=is_ocr)
+            return self.extract_precision(pdf_path, is_ocr=is_ocr, upload_name=upload_name)
         except MineruQuotaExceededError as exc:
             if (
                 self._config.mode == "auto"
@@ -169,11 +173,11 @@ class MineruCloudClient:
                     exc.code,
                     pdf_path.name,
                 )
-                return self.extract_flash(pdf_path, is_ocr=is_ocr)
+                return self.extract_flash(pdf_path, is_ocr=is_ocr, upload_name=upload_name)
             raise
 
     # ------------------------------------------------------------------
-    # Precision mode (/api/v4)
+    # Precision mode (/api/v4) — single & batch
     # ------------------------------------------------------------------
 
     def extract_precision(
@@ -181,25 +185,58 @@ class MineruCloudClient:
         pdf_path: Path,
         *,
         is_ocr: bool,
+        upload_name: str | None = None,
     ) -> CloudExtractResult:
-        """Upload, poll, and download the result ZIP via MinerU v4 Precision API."""
-        if not self._config.token:
+        """Upload, poll, and download the result ZIP for one PDF via MinerU v4."""
+        names = [upload_name] if upload_name is not None else None
+        results = self.extract_precision_batch(
+            [pdf_path],
+            is_ocr=is_ocr,
+            upload_names=names,
+            allow_partial_failures=False,
+        )
+        return results[0]
+
+    def extract_precision_batch(
+        self,
+        pdf_paths: list[Path],
+        *,
+        is_ocr: bool,
+        upload_names: list[str] | None = None,
+        allow_partial_failures: bool = False,
+    ) -> list[CloudExtractResult]:
+        """Submit one or more PDF chunks in a single MinerU v4 batch and download ZIPs."""
+        if not pdf_paths:
+            return []
+
+        token = self._config.resolve_token()
+        if not token:
             raise MineruAuthError(
                 "Precision mode requires a MinerU API token.",
                 code="MISSING_TOKEN",
                 stage="precision_submit",
                 hint=(
                     f"Obtain a free token at {TOKEN_MANAGEMENT_URL} and set "
-                    "PAPERLESS_MINERU_CLOUD_TOKEN (or MINERU_TOKEN)."
+                    "PAPERLESS_MINERU_CLOUD_TOKEN_FILE / PAPERLESS_MINERU_CLOUD_TOKEN "
+                    "(or MINERU_TOKEN)."
                 ),
             )
 
+        names = (
+            list(upload_names)
+            if upload_names is not None
+            else [
+                safe_upload_filename(p, chunk_index=idx if len(pdf_paths) > 1 else None)
+                for idx, p in enumerate(pdf_paths)
+            ]
+        )
+
         headers = {
-            "Authorization": f"Bearer {self._config.token}",
+            "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
         }
         payload: dict[str, Any] = {
-            "files": [{"name": pdf_path.name, "is_ocr": is_ocr}],
+            "files": [{"name": name, "is_ocr": is_ocr} for name in names],
             "model_version": self._config.model,
             "enable_formula": self._config.enable_formula,
             "enable_table": self._config.enable_table,
@@ -219,7 +256,7 @@ class MineruCloudClient:
         data = body.get("data") or {}
         batch_id = str(data.get("batch_id") or "")
         file_urls = data.get("file_urls") or []
-        if not batch_id or not file_urls:
+        if not batch_id or len(file_urls) < len(pdf_paths):
             raise MineruNetworkError(
                 "MinerU Precision API returned an unexpected batch upload response.",
                 code="INVALID_RESPONSE",
@@ -227,46 +264,116 @@ class MineruCloudClient:
                 hint="Check MinerU API availability and consumer debug logs.",
             )
 
-        upload_url = str(file_urls[0])
-        logger.debug(
-            "Uploading %s to MinerU Precision pre-signed URL %s (batch_id=%s)",
-            pdf_path.name,
-            sanitize_url(upload_url),
-            batch_id,
-        )
-        self._upload_presigned(upload_url, pdf_path, stage="precision_upload")
+        for idx, (local_path, upload_url) in enumerate(
+            zip(pdf_paths, file_urls, strict=False),
+        ):
+            logger.debug(
+                "Uploading %s (part %d/%d) to MinerU Precision %s (batch_id=%s)",
+                names[idx],
+                idx + 1,
+                len(pdf_paths),
+                sanitize_url(str(upload_url)),
+                batch_id,
+            )
+            self._upload_presigned(str(upload_url), local_path, stage="precision_upload")
 
         poll_url = f"{self._config.precision_base_url}/extract-results/batch/{batch_id}"
-        item = self._poll_precision(poll_url, batch_id=batch_id, headers=headers)
+        items = self._poll_precision_batch(
+            poll_url,
+            batch_id=batch_id,
+            expected_count=len(pdf_paths),
+            headers=headers,
+        )
 
-        zip_url = str(item.get("full_zip_url") or "")
-        if not zip_url:
-            raise MineruExtractFailedError(
-                f"MinerU batch {batch_id} finished without a full_zip_url.",
-                code="MISSING_RESULT",
-                stage="precision_download",
-                hint="Retry the document; if persistent, check MinerU service status.",
+        # Match returned items back to submission order (by file_name if present, else index).
+        ordered_items = self._order_batch_items(items, names)
+
+        results: list[CloudExtractResult] = []
+        for idx, item in enumerate(ordered_items):
+            state = str(item.get("state") or "unknown")
+            task_id = str(item.get("task_id") or f"{batch_id}:{idx}")
+
+            if state == "failed":
+                err = self._build_task_failed_error(item, task_id=task_id, mode="precision")
+                if not allow_partial_failures:
+                    raise err
+                results.append(CloudExtractResult(mode="precision", task_id=task_id, error=err))
+                continue
+
+            zip_url = str(item.get("full_zip_url") or "")
+            if not zip_url:
+                err = MineruExtractFailedError(
+                    f"MinerU batch {batch_id} item {idx + 1} finished without a full_zip_url.",
+                    code="MISSING_RESULT",
+                    stage="precision_download",
+                    hint="Retry the document; if persistent, check MinerU service status.",
+                )
+                if not allow_partial_failures:
+                    raise err
+                results.append(CloudExtractResult(mode="precision", task_id=task_id, error=err))
+                continue
+
+            def _refresh_zip_url(target_idx: int = idx, target_name: str = names[idx]) -> str:
+                refreshed = self._api_request(
+                    "GET",
+                    poll_url,
+                    headers=headers,
+                    mode="precision",
+                    stage="precision_poll",
+                )
+                ref_items = (refreshed.get("data") or {}).get("extract_result") or []
+                for ref_item in ref_items:
+                    if ref_item.get("file_name") == target_name and ref_item.get("full_zip_url"):
+                        return str(ref_item["full_zip_url"])
+                if target_idx < len(ref_items) and ref_items[target_idx].get("full_zip_url"):
+                    return str(ref_items[target_idx]["full_zip_url"])
+                return ""
+
+            logger.debug(
+                "Downloading MinerU Precision result ZIP from %s (batch_id=%s)",
+                sanitize_url(zip_url),
+                batch_id,
             )
+            try:
+                zip_bytes = self._download_bytes(
+                    zip_url,
+                    stage="precision_download",
+                    refresh_url_fn=_refresh_zip_url,
+                )
+            except MineruCloudError as err:
+                if not allow_partial_failures:
+                    raise
+                results.append(CloudExtractResult(mode="precision", task_id=task_id, error=err))
+                continue
 
-        logger.debug(
-            "Downloading MinerU Precision result ZIP from %s (batch_id=%s)",
-            sanitize_url(zip_url),
-            batch_id,
-        )
-        zip_bytes = self._download_bytes(zip_url, stage="precision_download")
-        return CloudExtractResult(
-            mode="precision",
-            task_id=str(item.get("task_id") or batch_id),
-            zip_bytes=zip_bytes,
-        )
+            results.append(
+                CloudExtractResult(
+                    mode="precision",
+                    task_id=task_id,
+                    zip_bytes=zip_bytes,
+                ),
+            )
+        return results
 
-    def _poll_precision(
+    @staticmethod
+    def _order_batch_items(
+        items: list[dict[str, Any]],
+        names: list[str],
+    ) -> list[dict[str, Any]]:
+        if len(items) == len(names) and all(item.get("file_name") for item in items):
+            by_name = {str(item["file_name"]): item for item in items}
+            if all(name in by_name for name in names):
+                return [by_name[name] for name in names]
+        return items[: len(names)]
+
+    def _poll_precision_batch(
         self,
         poll_url: str,
         *,
         batch_id: str,
+        expected_count: int,
         headers: dict[str, str],
-    ) -> dict[str, Any]:
+    ) -> list[dict[str, Any]]:
         deadline = self._monotonic() + self._config.timeout
         interval = self._config.poll_interval
         last_progress = ""
@@ -280,23 +387,28 @@ class MineruCloudClient:
                 stage="precision_poll",
             )
             extract_results = (body.get("data") or {}).get("extract_result") or []
-            if extract_results:
-                item = extract_results[0]
-                state = str(item.get("state") or "unknown")
-                progress = _extract_progress(item)
-                if progress and progress.format_short():
-                    last_progress = progress.format_short()
+            if len(extract_results) >= expected_count:
+                total_extracted = 0
+                total_pages = 0
+                for item in extract_results[:expected_count]:
+                    progress = _extract_progress(item)
+                    if progress:
+                        total_extracted += progress.extracted_pages
+                        total_pages += progress.total_pages
+                if total_pages > 0:
+                    last_progress = f"{total_extracted}/{total_pages} pages"
                     logger.debug(
-                        "MinerU Precision batch %s state=%s (%s)",
+                        "MinerU Precision batch %s progress: %s",
                         batch_id,
-                        state,
                         last_progress,
                     )
 
-                if state == "done":
-                    return item
-                if state == "failed":
-                    self._raise_task_failed(item, task_id=batch_id, mode="precision")
+                states = [
+                    str(item.get("state") or "unknown")
+                    for item in extract_results[:expected_count]
+                ]
+                if all(st in ("done", "failed") for st in states):
+                    return extract_results[:expected_count]
 
             remaining = deadline - self._monotonic()
             if remaining <= 0:
@@ -318,11 +430,13 @@ class MineruCloudClient:
         pdf_path: Path,
         *,
         is_ocr: bool,
+        upload_name: str | None = None,
     ) -> CloudExtractResult:
         """Upload, poll, and download Markdown via MinerU token-free Flash API."""
+        name = upload_name or safe_upload_filename(pdf_path)
         headers = {"Content-Type": "application/json"}
         payload: dict[str, Any] = {
-            "file_name": pdf_path.name,
+            "file_name": name,
             "language": self._config.language,
             "is_ocr": is_ocr,
             "enable_formula": self._config.enable_formula,
@@ -352,7 +466,7 @@ class MineruCloudClient:
 
         logger.debug(
             "Uploading %s to MinerU Flash pre-signed URL %s (task_id=%s)",
-            pdf_path.name,
+            name,
             sanitize_url(file_url),
             task_id,
         )
@@ -370,12 +484,26 @@ class MineruCloudClient:
                 hint="Retry the document; if persistent, check MinerU service status.",
             )
 
+        def _refresh_md_url() -> str:
+            refreshed = self._api_request(
+                "GET",
+                poll_url,
+                headers={},
+                mode="flash",
+                stage="flash_poll",
+            )
+            return str((refreshed.get("data") or {}).get("markdown_url") or "")
+
         logger.debug(
             "Downloading MinerU Flash Markdown from %s (task_id=%s)",
             sanitize_url(markdown_url),
             task_id,
         )
-        raw_bytes = self._download_bytes(markdown_url, stage="flash_download")
+        raw_bytes = self._download_bytes(
+            markdown_url,
+            stage="flash_download",
+            refresh_url_fn=_refresh_md_url,
+        )
         return CloudExtractResult(
             mode="flash",
             task_id=task_id,
@@ -410,7 +538,7 @@ class MineruCloudClient:
             if state == "done":
                 return item
             if state == "failed":
-                self._raise_task_failed(item, task_id=task_id, mode="flash")
+                raise self._build_task_failed_error(item, task_id=task_id, mode="flash")
 
             remaining = deadline - self._monotonic()
             if remaining <= 0:
@@ -427,23 +555,26 @@ class MineruCloudClient:
     # HTTP helpers with retry, backoff, and safe URL logging
     # ------------------------------------------------------------------
 
-    def _raise_task_failed(
+    def _build_task_failed_error(
         self,
         item: dict[str, Any],
         *,
         task_id: str,
         mode: EffectiveMode,
-    ) -> None:
+    ) -> MineruCloudError:
         err_code = item.get("err_code")
         err_msg = str(item.get("err_msg") or "Remote extraction failed")
         if err_code is not None and str(err_code).strip() not in ("", "0"):
-            raise_for_api_error(
-                str(err_code),
-                err_msg,
-                mode=mode,
-                stage=f"{mode}_poll",
-            )
-        raise MineruExtractFailedError(
+            try:
+                raise_for_api_error(
+                    str(err_code),
+                    err_msg,
+                    mode=mode,
+                    stage=f"{mode}_poll",
+                )
+            except MineruCloudError as mapped:
+                return mapped
+        return MineruExtractFailedError(
             f"MinerU {mode} task {task_id} failed: {err_msg}",
             code="-60010",
             stage=f"{mode}_poll",
@@ -488,7 +619,8 @@ class MineruCloudClient:
                     stage=stage,
                     hint=(
                         f"Generate or refresh your free token at {TOKEN_MANAGEMENT_URL} "
-                        "and update PAPERLESS_MINERU_CLOUD_TOKEN (or MINERU_TOKEN)."
+                        "and update PAPERLESS_MINERU_CLOUD_TOKEN_FILE / "
+                        "PAPERLESS_MINERU_CLOUD_TOKEN."
                     ),
                 )
 
@@ -639,13 +771,21 @@ class MineruCloudClient:
                 )
             return
 
-    def _download_bytes(self, download_url: str, *, stage: str) -> bytes:
-        safe_url = sanitize_url(download_url)
+    def _download_bytes(
+        self,
+        download_url: str,
+        *,
+        stage: str,
+        refresh_url_fn: Callable[[], str] | None = None,
+    ) -> bytes:
+        current_url = download_url
+        refreshed_once = False
         attempts = self._config.max_retries + 1
 
         for attempt in range(attempts):
+            safe_url = sanitize_url(current_url)
             try:
-                resp = self._transfer_client.get(download_url)
+                resp = self._transfer_client.get(current_url)
             except httpx.TransportError as exc:
                 if attempt < attempts - 1:
                     self._backoff(attempt, stage=stage, reason=type(exc).__name__)
@@ -657,6 +797,17 @@ class MineruCloudClient:
                     retryable=True,
                     hint="Check outbound HTTPS connectivity and retry.",
                 ) from exc
+
+            if resp.status_code == 403 and refresh_url_fn is not None and not refreshed_once:
+                refreshed_once = True
+                logger.warning(
+                    "Result download returned HTTP 403 (%s); refreshing pre-signed URL once.",
+                    safe_url,
+                )
+                fresh_url = refresh_url_fn()
+                if fresh_url:
+                    current_url = fresh_url
+                    continue
 
             if resp.status_code in _RETRYABLE_STATUS_CODES and attempt < attempts - 1:
                 retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
@@ -678,7 +829,7 @@ class MineruCloudClient:
             return resp.content
 
         raise MineruNetworkError(
-            f"Exhausted retries downloading result artifact ({safe_url}).",
+            f"Exhausted retries downloading result artifact ({sanitize_url(current_url)}).",
             code="DOWNLOAD_RETRY_EXHAUSTED",
             stage=stage,
         )

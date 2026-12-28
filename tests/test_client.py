@@ -412,3 +412,98 @@ def test_remote_task_failed_maps_err_code(tmp_path: Path) -> None:
 
     assert exc_info.value.code == "-60010"
     assert "corrupted page stream" in str(exc_info.value)
+
+
+@respx.mock
+def test_precision_batch_two_chunks_and_403_download_url_refresh(tmp_path: Path) -> None:
+    p1 = tmp_path / "part1.pdf"
+    p2 = tmp_path / "part2.pdf"
+    p1.write_bytes(b"%PDF-1.4 part1")
+    p2.write_bytes(b"%PDF-1.4 part2")
+
+    z1 = make_precision_zip(markdown="Chunk 1 text")
+    z2 = make_precision_zip(markdown="Chunk 2 text")
+
+    respx.post("https://mineru.net/api/v4/file-urls/batch").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "code": 0,
+                "data": {
+                    "batch_id": "b-multi",
+                    "file_urls": [
+                        "https://oss.example.com/u1",
+                        "https://oss.example.com/u2",
+                    ],
+                },
+            },
+        ),
+    )
+    respx.put("https://oss.example.com/u1").mock(return_value=httpx.Response(200))
+    respx.put("https://oss.example.com/u2").mock(return_value=httpx.Response(200))
+
+    # First poll returns expired URL for part 2; refresh poll returns fresh URL
+    respx.get("https://mineru.net/api/v4/extract-results/batch/b-multi").mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "extract_result": [
+                            {
+                                "task_id": "t2",
+                                "file_name": "doc_p2.pdf",
+                                "state": "done",
+                                "full_zip_url": "https://oss.example.com/z2_expired",
+                            },
+                            {
+                                "task_id": "t1",
+                                "file_name": "doc_p1.pdf",
+                                "state": "done",
+                                "full_zip_url": "https://oss.example.com/z1",
+                            },
+                        ],
+                    },
+                },
+            ),
+            httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "extract_result": [
+                            {
+                                "task_id": "t2",
+                                "file_name": "doc_p2.pdf",
+                                "state": "done",
+                                "full_zip_url": "https://oss.example.com/z2_fresh",
+                            },
+                            {
+                                "task_id": "t1",
+                                "file_name": "doc_p1.pdf",
+                                "state": "done",
+                                "full_zip_url": "https://oss.example.com/z1",
+                            },
+                        ],
+                    },
+                },
+            ),
+        ],
+    )
+    respx.get("https://oss.example.com/z1").mock(return_value=httpx.Response(200, content=z1))
+    respx.get("https://oss.example.com/z2_expired").mock(return_value=httpx.Response(403))
+    respx.get("https://oss.example.com/z2_fresh").mock(return_value=httpx.Response(200, content=z2))
+
+    cfg = MineruCloudConfig(token="tok", mode="precision")
+    with MineruCloudClient(cfg, sleep_fn=lambda _: None) as client:
+        results = client.extract_precision_batch(
+            [p1, p2],
+            is_ocr=True,
+            upload_names=["doc_p1.pdf", "doc_p2.pdf"],
+        )
+
+    # Results must be reordered to match input order despite out-of-order API response
+    assert len(results) == 2
+    assert results[0].task_id == "t1" and results[0].zip_bytes == z1
+    assert results[1].task_id == "t2" and results[1].zip_bytes == z2

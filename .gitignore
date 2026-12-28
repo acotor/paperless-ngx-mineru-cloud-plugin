@@ -27,6 +27,7 @@ docs/local/
 docs/rfcs/
 .env
 .env.*
+*.env
 !.env.example
 !deploy/docker/.env.example
 
